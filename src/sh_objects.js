@@ -274,6 +274,9 @@ void main(){
 }
 `;
 
+// >>> ARBRES palmiers : tronc annelé, fuselé, un peu courbe ; palmes plus fournies ; noix de coco ; et tout ce qu'il faut pour les abattre
+// (cassure déchiquetée, souche, tronc qui tombe et fléchit, couronne qui s'écrase, palmes détachées).
+// Un palmier debout ne fournit que iPosH et iPar : les autres attributs d'instance valent alors (0, 0, 0, 1).
 export const PALM_VS = HEAD + `
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
@@ -281,50 +284,114 @@ layout(location=2) in vec2 aUV;
 layout(location=3) in float aKind;
 layout(location=4) in vec4 iPosH;
 layout(location=5) in vec4 iPar;
-layout(location=6) in vec4 iFall;     // CASSE : palmier abattu (direction de chute x, z ; angle ; hauteur du sol sous la couronne). Nul pour un palmier debout.
+layout(location=6) in vec4 iFall;     // sens de la flexion dans le repère du palmier (x, z) ; mode : 0 debout, 1 tronc abattu et sa couronne, 2 souche, 3 palme détachée ; hauteur du sol sous la couronne
+layout(location=7) in vec4 iQuat;     // orientation du morceau abattu (x, y, z, w)
+layout(location=8) in vec4 iBase;     // position du bout cassé (ou de la palme détachée) ; hauteur de la cassure au-dessus du pied
+layout(location=9) in vec4 iEtat;     // flexion du tronc, écrasement de la couronne, frémissement des palmes, traînée des palmes (palme détachée : x = fondu)
+layout(location=10) in vec4 iPlus;    // part des palmes déjà détachées, graine, 1 si les noix sont tombées, cambrure du tronc
 uniform mat4 uViewProj;
 uniform float uTime;
 out vec3 vPos;
 out vec3 vN;
 out vec2 vUV;
-out float vKind;
+out float vKind;                      // kind du sommet + 4 × mode + 16 × graine (sur 64 valeurs)
+out vec2 vCut;                        // tronc : hauteur dans la zone d'éclats (m) ; palmes : fondu. Puis hauteur relative le long du tronc.
+// (peu de sorties, et aucune marquée « flat » : sur une puce à tuiles, chaque flottant sorti par sommet se paie)
+const float ECL = 0.20;               // demi-hauteur de la zone d'éclats autour de la cassure (comme ECLAT dans casse.js)
+vec3 rotq(vec4 q, vec3 v){ return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+float rayon(float h){ return mix(0.205, 0.108, pow(h, 0.85)) + 0.11 * exp(-h * 16.0) + 0.05 * smoothstep(0.90, 0.97, h); }
+vec2 courbe(float h, vec2 lean, float rot){ return lean * pow(h, 1.7) + vec2(cos(rot * 5.0), sin(rot * 5.0)) * (0.75 * h * (1.0 - h)); }
 void main(){
-  float H = iPosH.w, rot = iPar.x, sc = iPar.w;
+  float H = iPosH.w, rot = iPar.x, sc = iPar.w, mode = iFall.z, hc = iBase.w;
   vec2 lean = iPar.yz;
   float c = cos(rot), s = sin(rot);
-  vec3 wp, n;
-  if (aKind < 0.5) {
-    float h = aPos.y;
-    float r = mix(0.20, 0.105, h) + 0.10 * exp(-h * 18.0);
-    vec2 bend = lean * pow(h, 1.7);
-    wp = iPosH.xyz + vec3(aPos.x * r + bend.x, h * H, aPos.z * r + bend.y);
-    n = vec3(aPos.x, 0.0, aPos.z);
+  float kc = floor(aKind + 0.01), fi = fract(aKind + 0.001) * 64.0;
+  vec3 pl, n, wp;                     // position et normale au repos, par rapport au pied
+  vec2 cut = vec2(kc < 0.5 ? 99.0 : 1.0, 0.0);
+  vec2 uv = aUV;
+  bool vide = false;                  // sommet escamoté
+  float tt = 1.0;                     // position le long du morceau qui tombe : 0 à la cassure, 1 au sommet
+  if (mode > 2.5) {
+    // palme détachée : elle tourne autour de son milieu et ondule en planant
+    vec3 p = (aPos - iPosH.xyz) * sc;
+    float u = aUV.y - 0.5;
+    p.y += sin(uTime * 4.3 + iPlus.y * 40.0 + aUV.y * 2.0) * iEtat.z * u * u * 2.4;
+    wp = iBase.xyz + rotq(iQuat, p);
+    wp.y = max(wp.y, iFall.w + 0.03 + 0.05 * abs(aUV.x) + 0.10 * fract(aUV.y * 2.3 + iPlus.y * 7.0));
+    n = rotq(iQuat, aNrm);
+    vide = kc < 0.5 || kc > 2.5;
+    cut.x = iEtat.x;
   } else {
-    vec3 p = aPos * sc;
-    p.y += sin(uTime * 1.4 + rot * 7.0 + aUV.y * 2.5) * 0.11 * aUV.y * aUV.y * sc;
-    vec3 pr = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
-    wp = iPosH.xyz + vec3(lean.x, H, lean.y) + pr;
-    n = vec3(aNrm.x * c - aNrm.z * s, aNrm.y, aNrm.x * s + aNrm.z * c);
+    if (kc < 0.5) {
+      float cap = aPos.y < -0.5 ? 1.0 : aPos.y > 1.5 ? 2.0 : 0.0;
+      float h0 = mode > 0.5 && mode < 1.5 ? (hc - ECL) / H : 0.0, h1 = mode > 1.5 ? (hc + ECL) / H : 1.0;
+      float hh = mix(h0, h1, clamp(aPos.y, 0.0, 1.0));
+      if (cap > 0.5) {
+        // bouchon : le cœur du bois, en retrait dans la zone d'éclats ; il n'existe que du côté de la cassure
+        vide = mode < 0.5 || (mode < 1.5) != (cap < 1.5);
+        float ctr = step(dot(aPos.xz, aPos.xz), 0.25);
+        hh = (mode < 1.5 ? hc + ECL * 0.45 : hc - ECL * 0.45) / H;
+        float rr = rayon(hh) * 0.985;
+        vec2 bend = courbe(hh, lean, rot);
+        pl = vec3(aPos.x * rr + bend.x, hh * H - ctr * ECL * (mode < 1.5 ? 0.9 : 0.45), aPos.z * rr + bend.y);
+        n = vec3(aPos.x * 0.6, cap < 1.5 ? -1.0 : 1.0, aPos.z * 0.6);
+        uv = aPos.xz;
+      } else {
+        float rr = rayon(hh);
+        vec2 bend = courbe(hh, lean, rot);
+        pl = vec3(aPos.x * rr + bend.x, hh * H, aPos.z * rr + bend.y);
+        n = vec3(aPos.x, 0.0, aPos.z);
+        uv = vec2(aUV.x, hh * H);
+        if (mode > 0.5) cut.x = hh * H - (hc - ECL);
+      }
+      cut.y = hh;
+      tt = clamp((hh * H - hc) / max(H - hc, 0.1), 0.0, 1.0);
+    } else {
+      vec3 p = aPos * sc;
+      float u2 = aUV.y * aUV.y;
+      if (kc < 2.5) {
+        p.y += sin(uTime * 1.4 + rot * 7.0 + aUV.y * 2.5) * 0.11 * u2 * sc;
+        if (mode > 0.5) {
+          // frémissement : chaque palme vibre à sa façon après le choc
+          p.y += sin(uTime * 27.0 + fi * 2.1) * iEtat.z * 0.22 * u2 * sc;
+          p.xz += vec2(cos(fi * 1.3), sin(fi * 1.3)) * (sin(uTime * 21.0 + fi * 3.7) * iEtat.z * 0.16 * u2 * sc);
+          vide = fract(fi * 0.618 + iPlus.y) < iPlus.x;
+        }
+      } else vide = iPlus.z > 0.5;
+      vec3 pr = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
+      if (mode > 0.5 && kc < 2.5) pr.xz -= iFall.xy * (iEtat.w * u2 * 3.2 * sc);      // les palmes traînent derrière la couronne qui tombe
+      pl = vec3(lean.x, H, lean.y) + pr;
+      n = vec3(aNrm.x * c - aNrm.z * s, aNrm.y, aNrm.x * s + aNrm.z * c);
+      if (mode > 1.5) vide = true;
+    }
+    if (mode > 0.5 && mode < 1.5) {
+      // morceau abattu : il tourne d'un bloc autour de son bout cassé, fléchit (bout qui fouette) et se cambre (milieu qui plie)
+      vec2 b0 = courbe(hc / H, lean, rot);
+      float L = H - hc;
+      vec3 rel = pl - vec3(b0.x, hc, b0.y);
+      rel.xz += iFall.xy * (L * (iEtat.x * tt * tt + iPlus.w * 4.0 * tt * (1.0 - tt)));
+      wp = iBase.xyz + rotq(iQuat, rel);
+      n = rotq(iQuat, n);
+      if (kc > 0.5 && kc < 2.5) {
+        // couronne : au sol, les palmes du dessus s'affaissent et s'étalent, celles du dessous s'écrasent
+        vec3 cw = iBase.xyz + rotq(iQuat, vec3(lean.x - b0.x + iFall.x * L * iEtat.x, L, lean.y - b0.y + iFall.y * L * iEtat.x));
+        vec3 off = wp - cw;
+        float k = iEtat.y, up = max(off.y, 0.0);
+        float dy = up * k * (0.20 + 0.50 * aUV.y * sqrt(aUV.y));              // le pied de la palme tient, son bout retombe en arc
+        off.xz += normalize(off.xz + vec2(1e-3)) * (dy * 0.55);
+        off.y -= dy + 0.22 * k * aUV.y * aUV.y * sc;
+        wp = cw + off;
+        wp.y = max(wp.y, iFall.w + 0.04 + 0.26 * fract(fi * 0.37 + aUV.y * 2.3) - 0.03 * abs(aUV.x));
+      }
+    } else wp = iPosH.xyz + pl;
   }
-  // >>> CASSE palmier abattu : tout bascule autour du pied ; les palmes s'écrasent au sol au lieu de le traverser
-  if (iFall.z != 0.0) {
-    float ca = cos(iFall.z), sa = sin(iFall.z);
-    vec3 r = wp - iPosH.xyz;
-    float a = dot(r.xz, iFall.xy), b = r.y;
-    r.xz += iFall.xy * (a * ca + b * sa - a);
-    r.y = b * ca - a * sa;
-    float na = dot(n.xz, iFall.xy), nb = n.y;
-    n.xz += iFall.xy * (na * ca + nb * sa - na);
-    n.y = nb * ca - na * sa;
-    wp = iPosH.xyz + r;
-    if (aKind > 0.5) wp.y = max(wp.y, iFall.w + 0.04 + 0.30 * fract(aPos.x * 3.7 + aPos.z * 5.1 + aUV.y * 1.3));
-  }
-  // <<< CASSE
+  if (vide) wp = vec3(0.0);
   vPos = wp;
   vN = n;
-  vUV = aUV;
-  vKind = aKind;
-  gl_Position = uViewProj * vec4(wp, 1.0);
+  vUV = uv;
+  vKind = aKind + 4.0 * mode + 16.0 * floor(fract(iPlus.y) * 64.0);
+  vCut = cut;
+  gl_Position = vide ? vec4(2.0, 2.0, 2.0, 1.0) : uViewProj * vec4(wp, 1.0);
 }
 `;
 
@@ -333,44 +400,98 @@ in vec3 vPos;
 in vec3 vN;
 in vec2 vUV;
 in float vKind;
+in vec2 vCut;
 out vec4 o;
+// Ligne de déchirure autour du tronc (0 à 0,40 m) : des dents inégales. La souche garde ce que le tronc abattu perd.
+float dent(float a, float g){
+  float x = a * 9.0, k = floor(x), f = fract(x);
+  float d = hash11(k * 7.3 + g * 91.0) * (1.0 - abs(2.0 * f - 1.0));
+  x = a * 23.0; k = floor(x); f = fract(x);
+  d = d * 0.62 + 0.20 * hash11(k * 3.1 + g * 57.0) * (1.0 - abs(2.0 * f - 1.0)) + 0.18 * vnoise(vec2(a * 5.0, g * 37.0));
+  return d * 0.40;
+}
 void main(){
   vec3 toF = vPos - uCam;
   float dist = length(toF);
   vec3 I = toF / dist;
   if (dist < 3.4 && hash21(gl_FragCoord.xy) > (dist - 1.5) / 1.9) discard;      // CASSE : la caméra suit la voiture entre les palmiers, un tronc qui la frôle s'efface
   vec3 N = normalize(vN);
+  float g64 = floor(vKind * 0.0625 + 0.0005), km = vKind - 16.0 * g64, graine = g64 / 64.0;
+  float mode = floor(km * 0.25 + 0.001), kl = km - 4.0 * mode, kc = floor(kl + 0.01);
   vec3 col;
-  if (vKind < 0.5) {
-    vec3 alb = vec3(0.33, 0.285, 0.235) * (0.78 + 0.44 * vnoise(vec2(vUV.x * 9.0, vPos.y * 2.5)));
-    alb *= 0.82 + 0.18 * sin(vPos.y * 15.0);
+  if (kc < 0.5) {
+    vec3 alb;
+    float frais = 0.0, ombre = 1.0;
+    if (mode > 0.5 && dot(N, I) > 0.0) { N = -N; frais = 1.0; ombre = 0.62; }      // on voit l'intérieur du tronc cassé
+    if (kl > 0.1) {
+      // cœur du bois mis à nu : clair, fibreux, piqué de points sombres
+      float r = length(vUV);
+      float pts = smoothstep(0.50, 0.75, vnoise(vUV * 21.0 + graine * 40.0));
+      alb = mix(vec3(0.60, 0.46, 0.27), vec3(0.72, 0.60, 0.40), vnoise(vUV * 5.0 + graine * 9.0)) * (1.0 - 0.45 * pts) * (0.72 + 0.28 * smoothstep(1.0, 0.55, r));
+    } else {
+      float hm = vUV.y, an = vUV.x;
+      if (mode > 0.5) {
+        float e = vCut.x - dent(an, graine);
+        if (mode > 1.5) e = -e;
+        if (e < 0.0) discard;
+        frais = max(frais, 1.0 - smoothstep(0.0, 0.035, e));                       // tranche claire au bord de la déchirure
+      }
+      // écorce : des anneaux serrés (les cicatrices des palmes), des fibres, un pied plus sombre, du vert-de-gris sous la couronne
+      float w = vnoise(vec2(an * 16.0, hm * 1.3));
+      float ph = hm * (7.5 + 3.5 * vCut.y) + (w - 0.5) * 0.45;
+      float fr = fract(ph), id = floor(ph);
+      float net = 1.0 - sat(fwidth(ph) * 1.6);                                     // au loin les anneaux se fondent
+      float lip = mix(0.84, smoothstep(0.0, 0.22, fr) * (1.0 - smoothstep(0.86, 1.0, fr)), net);
+      alb = vec3(0.35, 0.300, 0.245) * (0.88 + 0.22 * hash11(id * 1.7 + graine * 13.0) * net);
+      alb *= 0.70 + 0.30 * lip;
+      alb *= 0.78 + 0.44 * vnoise(vec2(an * 44.0, hm * 2.4));
+      alb = mix(alb, alb * vec3(0.78, 0.88, 0.66), smoothstep(0.82, 1.0, vCut.y) * 0.6);
+      alb *= mix(0.72, 1.0, smoothstep(0.0, 0.07, vCut.y)) * mix(1.0, 0.62, smoothstep(0.93, 1.0, vCut.y));
+      if (mode < 0.5 || mode > 1.5) N = normalize(N + vec3(0.0, (fr - 0.45) * 0.55 * net, 0.0));      // debout, chaque anneau fait un léger bourrelet
+      if (frais > 0.0) alb = mix(alb, vec3(0.66, 0.52, 0.31) * (0.62 + 0.6 * vnoise(vec2(an * 70.0, hm * 6.0))), frais);
+    }
     float ndl = max(dot(N, uSunDir), 0.0);
-    col = alb * (SUN_E * ndl + ambient(N));
+    col = alb * (SUN_E * ndl + ambient(N)) * ombre;
+  } else if (kc > 2.5) {
+    // noix de coco : vertes ou brunes, à l'ombre de la couronne
+    float hn = hash11(vUV.x * 71.0 + 3.0);
+    vec3 alb = mix(vec3(0.150, 0.095, 0.045), vec3(0.150, 0.170, 0.050), step(0.45, hn)) * (0.8 + 0.4 * vnoise(vPos.xy * 30.0));
+    float ndl = max(dot(N, uSunDir), 0.0);
+    vec3 Hh = normalize(uSunDir - I);
+    col = alb * (SUN_E * ndl * 0.8 + ambient(N) * 0.7) + SUN_E * pow(max(dot(N, Hh), 0.0), 30.0) * 0.05 * ndl;
   } else {
     float u = vUV.x, v = vUV.y;
     float au = abs(u);
-    float prof = sin(PI * pow(v, 0.72)) * 0.96 + 0.04;
-    float fl = v * 38.0 + au * 2.6;
+    if (vCut.x < 0.999 && hash21(gl_FragCoord.xy + 17.0) > vCut.x) discard;       // palme détachée qui s'efface
+    float fid = floor((kl - kc) * 64.0 + 0.5), hv = hash11(fid * 3.7 + 1.3);
+    float fl = v * 40.0 + au * 3.0;
+    // contour de la palme, folioles inégales et pointues
+    float prof = (sin(PI * pow(v, 0.72)) * 0.96 + 0.04) * (0.80 + 0.20 * hash11(floor(fl) + fid * 31.0));
+    float e = sat(au / max(prof, 0.05));
     float tri = abs(fract(fl) - 0.5) * 2.0;
-    float comb = smoothstep(0.22, 0.46, tri);
-    comb = mix(comb, 0.78, sat(fwidth(fl) * 1.5));
+    float t0 = mix(0.12, 0.60, e * e);
+    float comb = smoothstep(t0, t0 + 0.22, tri);
+    comb = mix(comb, 0.92 - 0.50 * e * e, sat(fwidth(fl) * 1.5));
     float edge = 1.0 - smoothstep(prof - 0.06, prof, au);
     float rachis = 1.0 - smoothstep(0.03, 0.07, au);
     float a = edge * max(comb, rachis);
     if (a < 0.5) discard;
     if (dot(N, -I) < 0.0) N = -N;
-    vec3 alb = mix(vec3(0.045, 0.080, 0.020), vec3(0.105, 0.140, 0.035), v);
-    alb = mix(alb, vec3(0.115, 0.085, 0.045), step(1.5, vKind));
+    vec3 alb = mix(vec3(0.045, 0.080, 0.020), vec3(0.105, 0.140, 0.035), v) * (0.80 + 0.40 * hv);
+    alb = mix(alb, vec3(0.150, 0.135, 0.035), smoothstep(0.72, 1.0, hv) * 0.45 + smoothstep(0.70, 1.0, e) * 0.22);      // palmes plus jaunes, pointes qui sèchent
+    alb = mix(alb, vec3(0.115, 0.085, 0.045) * (0.80 + 0.40 * hv), step(1.5, kc));
+    alb = mix(alb, vec3(0.135, 0.140, 0.050), rachis * 0.6);
     float ndl = abs(dot(N, uSunDir));
     float back = pow(max(dot(I, uSunDir), 0.0), 3.0);
-    col = alb * (SUN_E * (ndl * 0.70 + back * 0.32 + pow(max(dot(I, uSunDir), 0.0), 9.0) * 0.40 * smoothstep(0.55, 1.0, au / max(prof, 0.05))) + ambient(N) * 0.55);
+    col = alb * (SUN_E * (ndl * 0.70 + back * 0.32 + pow(max(dot(I, uSunDir), 0.0), 9.0) * 0.40 * smoothstep(0.55, 1.0, e)) + ambient(N) * 0.55);
     vec3 Hh = normalize(uSunDir - I);
-    col += SUN_E * pow(max(dot(N, Hh), 0.0), 26.0) * 0.14;
+    col += SUN_E * pow(max(dot(N, Hh), 0.0), 26.0) * 0.14 * (0.6 + 0.8 * tri);
     col *= mix(0.40, 1.0, smoothstep(0.0, 0.45, v));
   }
   o = enc(applyHaze(col, I, dist), 1.0);
 }
 `;
+// <<< ARBRES
 
 export const PEOPLE_VS = HEAD + `
 layout(location=0) in vec2 aQ;

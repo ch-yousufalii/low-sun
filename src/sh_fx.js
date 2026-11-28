@@ -48,6 +48,9 @@ in float vKind;
 in vec3 vPos;
 uniform highp sampler2D uDepth;   // profondeur de la scène, copiée juste avant la fumée
 uniform vec3 uSoft;               // 1 / largeur, 1 / hauteur, 1 si la copie existe
+// >>> CAMÉRAS
+uniform vec3 uFum;                // fumée : opacité (1 en conduite, moins pendant un plan de crash), distances où elle commence à se voir et où elle est pleine
+// <<< CAMÉRAS
 out vec4 o;
 float zLin(float d){ return 0.4 * 26000.0 / (26000.0 - d * (26000.0 - 0.4)); }
 void main(){
@@ -67,7 +70,9 @@ void main(){
   } else {
     float r = length(vQ);
     float n = vnoise(vQ * 2.1 + vCol.a * 31.0 + vec2(uTime * 0.15, 0.0));
-    float a = (1.0 - smoothstep(0.30, 1.0, r + (n - 0.5) * 0.55)) * vCol.a * smoothstep(1.2, 5.5, dist) * smoothstep(0.02, 0.5, vPos.y);
+    // >>> CAMÉRAS
+    float a = (1.0 - smoothstep(0.30, 1.0, r + (n - 0.5) * 0.55)) * vCol.a * uFum.x * smoothstep(uFum.y, uFum.z, dist) * smoothstep(0.02, 0.5, vPos.y);
+    // <<< CAMÉRAS
     // fondu contre la profondeur : plus de bord net là où la bouffée traverse une carrosserie ou le sol
     if (uSoft.z > 0.5) {
       float zs = zLin(texture(uDepth, gl_FragCoord.xy * uSoft.xy).r), zp = zLin(gl_FragCoord.z);

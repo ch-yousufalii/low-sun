@@ -100,6 +100,9 @@ export class Crash {
     const b = { id: this.nextId++, kind, s: 0, d: 0, y: HC, vs: 0, vd: 0, vy: 0, yaw: 0, roll: 0, pitch: 0,
       sleep: false, still: 0, dig: 0, air: false, wasAir: false, vyMin: 0, age: 0, dm: mkDamage(), crF: 0, crR: 0, smoke: 0, eSm: 0, eSp: 0, eSt: 0, tWall: 0, tLand: 0, flip: 0,
       ref: null, parkK: null, paint: 0, shape, wheel: 0, wPrev: new Float64Array(8).fill(NaN), lkX: NaN, lkZ: NaN, lkT: 0, free: false };
+    // >>> CARAMBOLAGE les gros breaks (carrosserie 2, la plus haute) pèsent bien plus lourd : lancés, ils poussent le tas au lieu de s'y arrêter
+    if (kind !== 'joueur' && shape % 4 === 2) return mkRigid(b, 2350);
+    // <<< CARAMBOLAGE
     return mkRigid(b, kind === 'joueur' ? 1450 : 1250 + 170 * (shape % 4));
   }
 
@@ -132,15 +135,19 @@ export class Crash {
   // ---------- temps ----------
   scaleDt(dt) {
     this.tReal += dt;
-    if (this.slowHold > 0 && this.slowRun < 6.0) {      // DURÉE : des crashs qui durent un peu plus longtemps
-      this.ts += (this.slowTarget - this.ts) * (1 - Math.exp(-dt / 0.045));
+    // >>> CAMÉRAS rythme du ralenti : entrée en rampe (elle commence un instant avant le choc, voir guette()), sortie en rampe longue,
+    // d'abord douce puis franche ; entre deux chocs d'un carambolage le temps reprend, et replonge au choc suivant
+    if (this.slowHold > 0 && this.slowRun < 7.5) {      // DURÉE : des crashs qui durent un peu plus longtemps
+      this.ts += (this.slowTarget - this.ts) * (1 - Math.exp(-dt / 0.085));
       this.slowHold -= dt; this.slowRun += dt;
     } else {
       this.slowHold = 0;
-      this.ts += (1 - this.ts) * (1 - Math.exp(-dt / 0.26));
+      this.ts += (1 - this.ts) * (1 - Math.exp(-dt / (0.62 - 0.30 * clamp((this.ts - 0.2) / 0.6, 0, 1))));
+      this.slowRun = Math.max(0, this.slowRun - dt * 0.7);
       if (this.ts > 0.985) { this.ts = 1; this.slowRun = 0; }
     }
     return dt * this.ts;
+    // <<< CAMÉRAS
   }
   get expo() { const k = 1 - this.fade; return k * k; }
   // focale de la caméra de crash : on impose l'angle de champ voulu, quel que soit celui de la caméra de conduite
@@ -181,6 +188,10 @@ export class Crash {
     const w = this.world, p = w.p, pb = this.pb;
     if (this.bot) this.botInput(dt);
     if (this.dense) this.denseTraffic();
+    // >>> CARAMBOLAGE début d'un accident : les conducteurs qui arrivent sont pris par surprise
+    if (this.playerDyn && !this.accVu) this.surprise();
+    this.accVu = this.playerDyn;
+    // <<< CARAMBOLAGE
     if (!this.playerDyn) {
       pb.s = p.s; pb.d = p.d; pb.y = HC; pb.vs = p.v * Math.cos(p.yaw); pb.vd = p.v * Math.sin(p.yaw); pb.vy = 0;
       pb.sleep = false; pb.wheel = p.wheel; pb.air = false;
@@ -189,6 +200,17 @@ export class Crash {
     // les conducteurs intacts : ils s'écartent d'une épave (autre file, ou serrage dans la leur), puis reviennent au centre
     for (const c of w.traffic) {
       if (c.body) continue;
+      // >>> CARAMBOLAGE coup de volant de panique (voir attention()) : roues bloquées, la voiture part en travers et arrive sur le tas en toupie
+      if (c.perte) {
+        const sg = c.perte; c.perte = 0;
+        if (Math.abs(c.s - pb.s) < 140) {
+          const X = this.bodyOf(c);
+          X.w[1] = sg * c.dir * (1.2 + this.rnd() * 1.3); X.vd += sg * (0.8 + this.rnd() * 1.6); X.age = 0.3;
+          this.stats.pertes = (this.stats.pertes || 0) + 1;
+          continue;
+        }
+      }
+      // <<< CARAMBOLAGE
       let ctr = laneD(c.lane);
       const og = c.obsGap || 1e9;
       if (c.laneT > 0) c.laneT -= dt;
@@ -203,9 +225,26 @@ export class Crash {
       const lat = Math.min(2.6, 0.8 + c.cur * 0.2) * dt;
       if (Math.abs(c.d - ctr) > 0.005) c.d += clamp(ctr - c.d, -lat, lat);
     }
+    // >>> CARAMBOLAGE le même coup de volant de panique pour ceux qui traversaient le carrefour (voir surprise())
+    for (const c of w.cross) {
+      if (c.body || !c.perte || this.tSim < c.perteT) continue;
+      const sg = c.perte; c.perte = 0;
+      const X = this.bodyOfCross(c);
+      X.w[1] = sg * (1.0 + this.rnd() * 1.3); X.vs += sg * c.dir * (0.6 + this.rnd() * 1.6); X.age = 0.3;
+      this.stats.pertes = (this.stats.pertes || 0) + 1;
+    }
+    // <<< CARAMBOLAGE
     for (const b of this.bodies) if (!b.sleep) this.stepBody(b, dt);
     if (this.playerDyn && !pb.sleep) this.stepBody(pb, dt);
     this.collide();
+    // >>> CARAMBOLAGE dans un tas, une caisse poussée par une autre ne s'enfonce pas dans la chaussée (même garde-fou que dans stepBody, après les chocs)
+    for (let i = -1; i < this.bodies.length; i++) {
+      const b = i < 0 ? pb : this.bodies[i];
+      if (b.sleep || (i < 0 && !this.playerDyn)) continue;
+      const lo = lowest(b, w);
+      if (lo < -0.12) { b.y += -0.12 - lo; if (b.vy < 0) b.vy *= 0.5; derive(b); }
+    }
+    // <<< CARAMBOLAGE
     for (const b of this.bodies) if (b.ref) { b.ref.s = b.s; b.ref.d = b.d; b.ref.cur = Math.hypot(b.vs, b.vd); b.ref.wheel = b.wheel; }
     if (this.playerDyn) {
       p.s = pb.s; p.d = pb.d; p.v = Math.hypot(pb.vs, pb.vd); p.yaw = 0; p.steer = 0; p.acc = 0; p.brake = 1; p.roll = 0; p.pitch = 0;
@@ -260,15 +299,34 @@ export class Crash {
   // Un conducteur ne réagit qu'après son temps de réaction : c'est ce qui rend les carambolages possibles.
   leadFor(c, lead) {
     let g0 = lead, best = null, bd0 = 0;
-    // un conducteur sur cinq regardait ailleurs : il freine tard, et c'est lui qui provoque le carambolage
-    if (c.react === undefined) c.react = this.rnd() < 0.22 ? 1.3 + this.rnd() * 1.2 : 0.30 + this.rnd() * 0.60;
-    const chk = (bs, bd, bv, ext) => {
-      const g = (bs - c.s) * c.dir;
-      if (g > 0.5 && g < 75 && g < g0 && Math.abs(bd - c.d) < 1.95 + ext) { g0 = g; best = bv; bd0 = bd; }
-    };
-    for (const b of this.bodies) if (b.age > c.react) chk(b.s, b.d, b.vs * c.dir, b.eW - HW);
+    // >>> CARAMBOLAGE ce n'est plus l'âge de l'épave qui compte mais ce que le conducteur voit, et quand : voir attention()
+    let hz = null;
     const p = this.world.p, pb = this.pb;
-    if (this.playerDyn) { if (this.tDyn > c.react) chk(pb.s, pb.d, pb.vs * c.dir, pb.eW - HW); }
+    // le joueur en perdition n'est plus une voiture qu'on suit sagement : c'est une épave comme les autres, qu'il faut avoir vue à temps
+    const duJoueur = this.playerDyn && c.dir > 0 && Math.abs(lead - (p.s - c.s)) < 1e-4;
+    if (duJoueur) g0 += 0.01;
+    const chk = (bs, bd, bv, ext, X) => {
+      const g = (bs - c.s) * c.dir;
+      if (g > 0.5 && g < 75 && g < g0 && Math.abs(bd - c.d) < 1.95 + ext) { g0 = g; best = bv; bd0 = bd; hz = X; }
+    };
+    for (const b of this.bodies) chk(b.s, b.d, b.vs * c.dir, b.eW - HW, b);
+    if (this.playerDyn) chk(pb.s, pb.d, pb.vs * c.dir, pb.eW - HW, pb);
+    // la voiture de devant, intacte, qui pile devant l'accident : même danger, et celui qui la suit de trop près la percute
+    let meneur = false;
+    if (this.urgT > this.tSim - 4) for (const o of this.world.traffic) {
+      if (o === c || o.body || o.lane !== c.lane || !(o.urg > this.tSim - 1.2)) continue;
+      const g = (o.s - c.s) * c.dir;
+      if (g > 0.5 && g < 75 && g <= g0 + 0.01) { g0 = g; best = o.cur; bd0 = o.d; meneur = true; hz = o; }
+    }
+    // ce qu'il a devant lui et dans combien de temps il le touche : la caméra s'en sert pour être en place avant le choc
+    c.obs = hz; c.ttc = best !== null && c.cur - best > 0.5 ? Math.max(0, g0 - 4.9) / (c.cur - best) : 1e9; c.obsT = this.tSim;
+    if (best !== null && !this.attention(c, g0, best, bd0)) {
+      best = null;
+      // il n'a encore rien vu : il garde sa vitesse, même derrière une voiture qui freine à fond
+      if (meneur || duJoueur) { c.blockT = 0; c.obsGap = 1e9; this._lead.gap = 1e9; this._lead.v = c.v; this._lead.dec = 8.5; return this._lead; }
+    }
+    this._lead.dec = 8.5;
+    // <<< CARAMBOLAGE
     // ÉVITEMENT : les voitures évitaient trop le joueur ; face au joueur à contresens, plus personne ne freine ni ne s'écarte
     if (best === null) {
       c.blockT = 0; c.obsGap = 1e9;
@@ -289,8 +347,67 @@ export class Crash {
     if (g0 < 17 && c.cur < 1.5) c.blockT = (c.blockT || 0) + this.dtCur; else c.blockT = 0;
     c.obsGap = g0; c.obsD = bd0;
     this._lead.gap = g0; this._lead.v = Math.max(-6, best);
+    // >>> CARAMBOLAGE chacun freine comme il peut ; celui qui pile devient à son tour un danger pour celui qui le suit
+    // la distance est traduite pour la loi de freinage de la circulation : celui qui a vu à temps s'arrête à trois mètres de l'épave, quel que soit son freinage
+    const dec = this._lead.dec = c.dec || 8.5;
+    this._lead.gap = 7.5 + Math.min(g0 - 7.5, Math.sqrt(1.5 * dec * Math.max(0, g0 - 8.2)) / 1.1);
+    if (this._lead.v + (this._lead.gap - 7.5) * 1.1 < c.cur - 1 && c.cur > 3) { c.urg = this.tSim; this.urgT = this.tSim; }
+    // <<< CARAMBOLAGE
     return this._lead;
   }
+
+  // >>> CARAMBOLAGE
+  // Le conducteur c a-t-il vu le danger qui est devant lui, à la distance gap, et qui roule à bv dans son sens (épave, voiture qui pile) ?
+  // Dans les premières secondes d'un accident, plus d'un conducteur sur deux regardait ailleurs : il ne réagit que lorsque le choc est à une
+  // seconde, trop tard pour s'arrêter, et il s'encastre dans le tas. Les autres freinent après leur temps de réaction. Une fois les épaves
+  // posées, feux de détresse allumés, presque tout le monde les voit : la réaction en chaîne s'éteint d'elle-même.
+  attention(c, gap, bv, bd) {
+    if (!(c.vuT > 0) || this.tSim - c.vuDer > 1.0) {
+      c.vuT = 0; c.alerte = false;
+      // ceux qui étaient là au moment du choc ont déjà leur profil (surprise()) ; ceux qui arrivent plus tard voient les épaves de loin
+      if (!(this.tSim - c.profT < 14)) this.profil(c, 0.03);
+    }
+    c.vuT += this.dtCur; c.vuDer = this.tSim;
+    if (c.alerte) return true;
+    const clos = c.cur - bv;
+    if (c.inatt) {
+      if (clos > 0.5 && (gap - 5.2) / clos < c.tauR) {
+        c.alerte = true;
+        // coup de volant de panique : la voiture décroche et part en toupie vers le tas
+        if (!c.cross && c.cur > 14 && this.rnd() < 0.40) c.perte = bd !== undefined && Math.abs(c.d - bd) > 0.3 ? Math.sign(c.d - bd) : (this.rnd() < 0.5 ? 1 : -1);
+      }
+    } else if (c.vuT > c.react) c.alerte = true;
+    return c.alerte;
+  }
+  // Profil d'un conducteur devant un danger : inattentif avec la probabilité p, et comment il freine.
+  profil(c, p) {
+    const lourd = (c.shape & 3) === 2;
+    c.inatt = this.rnd() < p;
+    c.tauR = 0.45 + this.rnd() * 0.8;                               // l'inattentif réagit quand le choc est à moins de tauR secondes
+    c.react = 0.45 + this.rnd() * 0.6;                              // l'attentif, après son temps de réaction
+    c.dec = c.inatt ? (6.0 + this.rnd() * 2.8) * (lourd ? 0.78 : 1) : 7.4 + this.rnd() * 1.4;      // freinage (m/s²) : surpris, on freine mal, et un gros break encore moins bien
+    c.profT = this.tSim;
+  }
+  // Le premier gros choc vient d'avoir lieu : tous ceux qui roulent vers lui, à quelques secondes de là, sont pris par surprise.
+  // Plus d'un sur deux parmi les plus proches ne réagira qu'au dernier moment ; ceux qui arriveront après verront les épaves de loin.
+  surprise() {
+    const pb = this.pb, w = this.world;
+    for (const c of w.traffic) {
+      if (c.body) continue;
+      const g = (pb.s - c.s) * c.dir;                               // distance qui lui reste jusqu'au lieu du choc
+      if (g > -12 && g < 230) this.profil(c, g < 120 ? 0.58 : 0.30);
+    }
+    // au carrefour, ceux qui traversent : même surprise ; et ceux qui s'engageaient voient le choc sous leur nez — plus d'un sur deux pile,
+    // part en travers et s'immobilise au milieu du carrefour, en plein passage des autres
+    const carrefour = jctDist(pb.s) < 30;
+    for (const c of w.cross) {
+      if (c.body || Math.abs(c.s - pb.s) > 120) continue;
+      const g = (0 - c.d) * c.dir;                                  // distance qui lui reste jusqu'à l'axe du boulevard
+      if (g > -8 && g < 90) this.profil(c, 0.55);
+      if (carrefour && g > 2 && g < 44 && c.cur > 6 && this.rnd() < 0.62) { c.perte = this.rnd() < 0.5 ? 1 : -1; c.perteT = this.tSim + 0.12 + this.rnd() * 0.5; }
+    }
+  }
+  // <<< CARAMBOLAGE
 
   // ---------- une voiture hors de contrôle : un pas ----------
   stepBody(b, dt) {
@@ -335,11 +452,74 @@ export class Crash {
     if (dm.bumpF > 0 && dm.bumpF < 1.5) { dm.tF -= dt * (0.3 + Math.min(1, Math.hypot(b.vs, b.vd) / 8)); if (dm.tF <= 0) this.dropBumper(b, 1); }
     if (dm.bumpR > 0 && dm.bumpR < 1.5) { dm.tR -= dt * (0.3 + Math.min(1, Math.hypot(b.vs, b.vd) / 8)); if (dm.tR <= 0) this.dropBumper(b, -1); }
     const sp = Math.hypot(b.vs, b.vd, b.vy), wm = Math.hypot(b.w[0], b.w[1], b.w[2]);
+    // >>> CARAMBOLAGE presque immobile contre une autre carrosserie, la caisse se dégage des derniers centimètres (voir desserre())
+    if (sp < 0.8 && wm < 1.0 && this.tSim > (b.tDes || 0) && (b.nDes || 0) < 20) {      // (même sans appui au sol : une caisse retenue par une autre)
+      const reste = this.desserre(b);
+      if (reste > 0) {
+        b.nDes = (b.nDes || 0) + 1; b.still = Math.min(b.still, 0.3); b.tDes = this.tSim + 0.012;
+        // elle tremblote contre l'autre et y retourne à chaque fois : on l'immobilise là, une fois dégagée
+        if (b.nDes >= 6 && reste < 0.03) { b.sleep = true; b.gele = true; b.vs = b.vd = b.vy = 0; b.w[0] = b.w[1] = b.w[2] = 0; }
+      } else b.tDes = this.tSim + 0.25;
+    }
+    // <<< CARAMBOLAGE
     if (!b.air && sp < 0.30 && wm < 0.22) {
       b.still += dt;
       if (b.still > 0.6) { b.sleep = true; b.vs = b.vd = b.vy = 0; b.w[0] = b.w[1] = b.w[2] = 0; }
     } else b.still = 0;
   }
+
+  // >>> CARAMBOLAGE
+  // Dernier garde-fou avant le repos, pour les tas : les points de contact de la physique sont un échantillonnage, et dans un tas serré il
+  // peut rester quelques centimètres de tôle l'une dans l'autre. On reprend la mesure fine des essais (overlap), en plus léger, et la caisse
+  // s'écarte d'autant — à l'horizontale, ou vers le haut si elle est posée sur l'autre. Renvoie 0 si rien n'a bougé, sinon ce qui reste
+  // de pénétration après coup (en mètres, jamais nul).
+  desserre(b) {
+    const pb = this.pb;
+    let bouge = false, reste = 0;
+    for (let i = -1; i < this.bodies.length; i++) {
+      const B = i < 0 ? pb : this.bodies[i];
+      if (B === b || (i < 0 && !this.playerDyn) || Math.hypot(B.cs - b.cs, B.cd - b.cd) > 5.3) continue;
+      const o = overlap(b, B, 2);
+      if (o < 0.02) continue;
+      const pas = Math.min(o * 1.15, 0.14) + 0.004;
+      if (Math.abs(b.cy - B.cy) > 0.45) {
+        // l'une sur l'autre : celle du dessus remonte
+        if (b.cy > B.cy) { b.y += pas; derive(b); } else { B.y += pas; derive(B); }
+      } else {
+        // quatre directions possibles : la ligne des centres, le travers de l'autre voiture, son axe, et vers le haut si elle s'appuie
+        // dessus ; on garde celle qui dégage le mieux
+        const es = b.cs - B.cs, ed = b.cd - B.cd, l = Math.hypot(es, ed), cb = Math.cos(B.yaw), sb = Math.sin(B.yaw);
+        const lat = (-es * sb + ed * cb) >= 0 ? 1 : -1, lon = (es * cb + ed * sb) >= 0 ? 1 : -1;
+        const D = [l < 0.3 ? 0 : es / l, l < 0.3 ? (b.d >= B.d ? 1 : -1) : ed / l, -sb * lat, cb * lat, cb * lon, sb * lon];
+        const s0 = b.s, d0 = b.d, y0 = b.y, nq = b.cy > B.cy - 0.12 ? 4 : 3;
+        let best = 0, bo = 1e9;
+        for (let q = 0; q < nq; q++) {
+          if (q < 3) { b.s = s0 + D[q * 2] * pas; b.d = d0 + D[q * 2 + 1] * pas; b.y = y0; } else { b.s = s0; b.d = d0; b.y = y0 + pas; }
+          derive(b);
+          const o2 = overlap(b, B, 2);
+          if (o2 < bo - 0.004) { bo = o2; best = q; }
+          if (o2 < 0.01) break;
+        }
+        reste = Math.max(reste, bo);
+        if (best === 3) {
+          // posée sur l'autre : elle reste là où elle ne la traverse plus, immobile
+          b.s = s0; b.d = d0; b.y = y0 + pas; derive(b);
+          if (bo < 0.03) { b.sleep = true; b.gele = true; b.vs = b.vd = b.vy = 0; b.w[0] = b.w[1] = b.w[2] = 0; }
+        } else {
+          // l'autre dort déjà : on s'écarte seule ; sinon chacune fait la moitié du chemin. Coincée (s'écarter seule ne suffit pas, une
+          // troisième voiture la retient) : l'autre fait sa moitié aussi et se réveille, le tas se desserre de proche en proche.
+          const coince = B.sleep && !B.gele && bo > 0.03;
+          if (coince) { B.sleep = false; B.still = 0.3; }
+          const k = B.sleep ? 1 : 0.5, ns = D[best * 2], nd = D[best * 2 + 1];
+          b.s = s0 + ns * pas * k; b.d = d0 + nd * pas * k; b.y = y0; derive(b);
+          if (!B.sleep) { B.s -= ns * pas * 0.5; B.d -= nd * pas * 0.5; derive(B); }
+        }
+      }
+      bouge = true;
+    }
+    return bouge ? Math.max(reste, 0.001) : 0;
+  }
+  // <<< CARAMBOLAGE
 
   // Choc de la voiture X contre un obstacle rond, fixe ou lourd, planté en (s, d). Renvoie la violence (m/s), 0 s'il n'y a pas contact.
   fixe(X, s, d, rayon, masse) {
@@ -575,6 +755,46 @@ export class Crash {
         break;
       }
     }
+    // >>> CARAMBOLAGE
+    // deux voitures encore intactes : celle qui n'a pas vu la file piler percute celle de devant, et la réaction en chaîne remonte la file.
+    // Sans élan (file à l'arrêt derrière une épave ou à un feu), celle de derrière bute simplement : deux voitures intactes ne se chevauchent jamais.
+    {
+      const T = w.traffic, accident = this.playerDyn || this.urgT > this.tSim - 6;
+      for (let i = 0; i < T.length; i++) {
+        const c = T[i];
+        if (c.body || Math.abs(c.s - pb.s) > 260) continue;
+        for (let k = i + 1; k < T.length; k++) {
+          const o = T[k];
+          if (o.body || o.dir !== c.dir || Math.abs(o.s - c.s) > 4.95 || Math.abs(o.d - c.d) > 1.7) continue;
+          const derriere = (c.s - o.s) * c.dir > 0 ? o : c, devant = derriere === o ? c : o;
+          if (accident && derriere.cur - devant.cur >= 1.5) {
+            const K1 = this.kinOf(derriere), K2 = this.kinOf(devant); this.kinN -= 2;
+            if (!obb(K1, K2, h) || !this.touch(K1, K2)) continue;
+            this.impact(this.bodyOf(derriere), this.bodyOf(devant), h);
+            this.stats.carambolages++;
+            break;
+          }
+          // (dans la même file seulement, et sans saut visible : la voiture de derrière recule de quelques centimètres par pas)
+          if (Math.abs(o.d - c.d) < 1.0) { derriere.s -= Math.min(4.95 - Math.abs(o.s - c.s), 8 * this.dtCur) * derriere.dir; derriere.cur = Math.min(derriere.cur, devant.cur); }
+        }
+      }
+    }
+    // une voiture qui traverse le carrefour n'a pas pu s'arrêter : elle percute une épave immobile, ou la voiture du joueur à l'arrêt
+    for (let ci = 0; ci < w.cross.length; ci++) {
+      const c = w.cross[ci];
+      if (c.body || c.cur < 0.6) continue;
+      for (let bi = -1; bi < this.bodies.length; bi++) {
+        const B = bi < 0 ? (this.playerDyn && pb.sleep ? pb : null) : this.bodies[bi];
+        if (!B || !B.sleep || Math.abs(c.s - B.s) > 6 || Math.abs(c.d - B.d) > 6 || B.cy - B.eY > 1.5) continue;
+        const K = this.kin(this.kinN++), f = c.dir > 0 ? 1 : -1; this.kinN--;
+        K.cs = K.s = c.s; K.cd = K.d = c.d; K.yaw = c.yaw; K.vs = 0; K.vd = 0; K.shape = c.shape; K.R[0] = K.R[8] = 0; K.R[2] = f; K.R[6] = -f;
+        if (!obb(K, B, h) || !this.touch(K, B)) continue;
+        this.impact(this.bodyOfCross(c), B, h);
+        this.stats.carambolages++;
+        break;
+      }
+    }
+    // <<< CARAMBOLAGE
   }
 
   bodyOf(c) {
@@ -647,6 +867,10 @@ export class Crash {
     const rvs = B.vs - A.vs, rvd = B.vd - A.vd, sev0 = -(rvd * nx + (B.vy - A.vy) * ny + rvs * nz);
     // une épave immobile qu'on touche doucement sert d'appui sans se réveiller : c'est ce qui laisse un tas de tôle se poser pour de bon
     const appui = B.sleep && sev0 < 1.2;
+    // >>> CARAMBOLAGE une caisse immobilisée par le garde-fou de repos (desserre) ne se réveille que sur un vrai choc ; c'est l'autre qui s'écarte
+    if (sev0 >= 1.2) { A.gele = false; B.gele = false; }
+    else if (A.gele && A.sleep) { if (!B.sleep) this.impact(B, A, h); return; }
+    // <<< CARAMBOLAGE
     A.sleep = false;
     if (!appui) B.sleep = false;
     if (sev0 > 0.6) { A.still = 0; B.still = 0; }
@@ -667,6 +891,17 @@ export class Crash {
       ny = (u < 0.58 ? 1 : u < 0.86 ? -1 : 0) * k * (0.30 + this.rnd() * 0.70);
       const q = 1 / Math.hypot(nx, ny, nz); nx *= q; ny *= q; nz *= q;
     }
+    // >>> CARAMBOLAGE une voiture lancée qui arrive sur une épave presque arrêtée : plus d'une fois sur trois son nez grimpe sur la tôle, et elle monte sur le tas
+    if (Math.abs(c.ny) < 0.2 && sev0 > 9 && A.upY > 0.85 && B.upY > 0.85) {
+      const va = Math.hypot(A.vs, A.vd), vb = Math.hypot(B.vs, B.vd);
+      const X = va > vb + 7 && vb < 5 ? A : vb > va + 7 && va < 5 ? B : null;
+      if (X && this.rnd() < 0.40) {
+        ny = (X === A ? -1 : 1) * (0.30 + this.rnd() * 0.24); nx = c.nx; nz = c.nz;
+        const q = Math.sqrt(1 - ny * ny) / (Math.hypot(nx, nz) || 1); nx *= q; nz *= q;
+        this.stats.montees = (this.stats.montees || 0) + 1;
+      }
+    }
+    // <<< CARAMBOLAGE
     const e0 = energy(A) + energy(B), vyA = A.vy, vyB = B.vy;
     const sev = resolve(A, B, nx, ny, nz, c.px, c.py, c.pz, 0.05 + 0.22 * Math.exp(-Math.max(sev0, 0) / 5), 0.45);
     // les autres points de contact : là aussi les tôles cessent de se rapprocher
@@ -688,6 +923,7 @@ export class Crash {
     if (this.onImpact) this.onImpact(A, B, sev, near);                      // POINTS
     if (sev < 1.2) return;
     A.crashT = 0; B.crashT = 0;
+    A.nDes = 0; B.nDes = 0;      // CARAMBOLAGE : un vrai choc, le garde-fou de repos (desserre) repart de zéro
     // l'énergie perdue froisse la tôle des deux voitures
     const sa = this.crush(A, c.px, c.py, c.pz, -nx, -ny, -nz, dE * 0.5, sev), sb = this.crush(B, c.px, c.py, c.pz, nx, ny, nz, dE * 0.5, sev);
     // la tôle marque aussi aux autres points de contact
@@ -721,10 +957,18 @@ export class Crash {
     this.shakeReq = Math.max(this.shakeReq, clamp(sev * 0.012, 0.03, 0.30));
     this.noise('choc', clamp(sev / 28, 0.2, 1));
     if (sev >= SERIEUX) this.stats.serieux++;
+    // >>> CARAMBOLAGE tant que ça tape encore autour du joueur, l'accident n'est pas fini (voir chaineVive())
+    if (sev >= SERIEUX) this.tChoc = this.tReal;
+    // <<< CARAMBOLAGE
     const joueur = A === pb || B === pb;
     if (sev >= RALENTI && (joueur || this.cam.on)) {
       this.slowTarget = sev > 20 ? 0.16 : 0.21;
       this.slowHold = Math.max(this.slowHold, clamp(1.2 + sev * 0.06, 1.5, 3.6));
+      // >>> CAMÉRAS les gros chocs sont tenus plus longtemps, et plus profond ; un choc entre deux autres voitures, moins
+      if (sev > 30) this.slowTarget = 0.135;
+      if (joueur) this.slowHold = Math.max(this.slowHold, clamp(1.2 + sev * 0.078, 1.5, 4.5));
+      else if (this.slowHold < 1.0 + sev * 0.045) this.slowHold = Math.min(this.slowHold + 0.6, clamp(1.0 + sev * 0.045, 1.2, 2.6));
+      // <<< CAMÉRAS
       this.calm = 0; this.redresse = false; pb.free = false;
       if (joueur || (this.cam.on && sev >= 7)) {      // AUTRES : seuil abaissé de 9 à 7, la caméra va voir plus souvent les chocs des autres voitures
         const O = A === pb ? B : A;
@@ -733,6 +977,9 @@ export class Crash {
           const lz = (c.pz - pb.s) * Math.cos(pb.yaw) + (c.px - pb.d) * Math.sin(pb.yaw);
           kind = (!O.ref && O.kind === 'trafic' && jctDist(c.pz) < 20) ? 'carrefour' : Math.abs(lz) < 1.2 ? 'cote' : O.kind === 'garee' ? 'garee' : (O.ref && O.ref.dir < 0 && lz > 0) ? 'frontal' : (O.ref && O.ref.cur < 2 && lz > 0) ? 'file' : 'arriere';
         }
+        // >>> CAMÉRAS un choc entre deux autres voitures se filme dans leur sens de marche à elles
+        if (!joueur) { this.shot({ s: c.pz, d: c.px, y: c.py, A, B, kind, dir: A.vs + B.vs >= 0 ? 1 : -1, sev, side: c.px > 1.2 ? -1 : 1 }, Math.hypot(pb.vs, pb.vd) < 4 ? 1.2 : 1.6); return; }
+        // <<< CAMÉRAS
         this.shot({ s: c.pz, d: c.px, y: c.py, A, B, kind, dir: pb.vs + this.world.p.v >= 0 ? 1 : -1, sev, side: c.px > 1.2 ? -1 : 1 }, joueur ? 0.9 : 1.2);
       }
     }
@@ -740,7 +987,16 @@ export class Crash {
 
   // Coupe de caméra : un angle dédié au choc. minGap : temps réel minimal depuis la coupe précédente.
   shot(info, minGap) {
-    if (this.cam.on && (this.cam.since < Math.max(minGap, 0.9) || this.nCuts >= 4)) return;
+    // >>> CAMÉRAS le plus gros choc de la séquence a droit à son angle, même juste après une coupe ; un long carambolage a droit à plus de plans ;
+    // on ne quitte pas un plan pris en avance avant son choc, ni les deux voitures qu'on regarde déjà, ni une pièce qu'on vient de prendre
+    const C = this.cam, gros = C.on && info.sev >= 13 && info.sev > C.sevMax * 1.15 && !C.heroVu && info.kind !== 'arrivee';
+    if (C.on && (C.since < (gros ? 0.5 : Math.max(minGap, 0.9)) || this.nCuts >= (gros ? 14 : 10))) return;
+    if (C.on && !gros) {
+      const T = C.temoin;
+      if (T) { const a = T.A.body || T.A, b = T.B.body || T.B; if ((T.avant && !T.choc) || ((info.A === a || info.A === b || info.B === a || info.B === b) && T.t < 2.2)) return; }
+      if (C.suit && C.suit.on && C.suit.t < 0.7) return;
+    }
+    // <<< CAMÉRAS
     const was = this.cam.on;
     if (!was) this.nCuts = 0;
     this.nCuts++;
@@ -868,6 +1124,9 @@ export class Crash {
     D.w[i * 3] = w[0] + (this.rnd() - 0.5) * sw; D.w[i * 3 + 1] = w[1] + (this.rnd() - 0.5) * sw; D.w[i * 3 + 2] = w[2] + (this.rnd() - 0.5) * sw;
     D.idx[i] = idx; D.own[i] = X.id; D.hero[i] = X === pb ? 1 : 0;
     D.ctr[i * 3] = cx; D.ctr[i * 3 + 1] = cy; D.ctr[i * 3 + 2] = cz;
+    // >>> CAMÉRAS une roue, un capot ou un pare-chocs qui s'envole : la caméra le suivra peut-être un instant
+    this.cam.pieceVue(kind, D.s[i], D.d[i], D.y[i]);
+    // <<< CAMÉRAS
     if (Math.abs(X.s - pb.s) < 60) this.noise('piece', kind === 1 ? 0.3 : 0.22);
   }
   // Hauteur du sol en (s, d) : plat sur la chaussée, terrain ailleurs.
@@ -1002,7 +1261,9 @@ export class Crash {
       if (k === 3) {
         const dr = Math.exp(-dt * 1.3);
         P.vx[i] *= dr; P.vz[i] *= dr; P.vy[i] += (0.55 * P.aux[i] / 2 - P.vy[i]) * (1 - Math.exp(-dt * 1.2));
-        P.size[i] += P.aux[i] * dt * (0.4 + 0.6 * P.life[i] / P.max[i]);
+        // >>> CAMÉRAS pendant un plan de crash les bouffées s'étalent deux fois moins : des panaches, pas une nappe qui noie l'image
+        P.size[i] += P.aux[i] * dt * (0.4 + 0.6 * P.life[i] / P.max[i]) * (this.cam.on ? 0.5 : 1);
+        // <<< CAMÉRAS
       } else P.vy[i] -= G * dt * (k === 0 ? 0.75 : 1);
       P.x[i] += P.vx[i] * dt; P.y[i] += P.vy[i] * dt; P.z[i] += P.vz[i] * dt; P.rot[i] += P.vrot[i] * dt;
       const floor = P.gy[i] + (k === 3 ? P.size[i] * 0.3 : 0.012);
@@ -1149,6 +1410,9 @@ export class Crash {
     if (C.on && !this.playerDyn && this.slowHold <= 0 && this.ts > 0.6) C.stop();
     if (C.on && !this.on) C.stop();
     C.update(dtReal);
+    // >>> CAMÉRAS
+    if (this.on && !this.fadePhase) this.guette();
+    // <<< CAMÉRAS
     if (this.shakeReq > 0) {
       if (C.on) C.kick(this.shakeReq * 0.09); else if (cam) cam.shake = Math.max(cam.shake, this.shakeReq);
       this.shakeReq = 0;
@@ -1186,7 +1450,7 @@ export class Crash {
         }
       }
       if (dm.steam > 0) {
-        dm.steam -= dt; b.eSt += dt * 26 * Math.min(1, dm.steam / 3);
+        dm.steam -= dt; b.eSt += dt * (this.cam.on ? 15 : 26) * Math.min(1, dm.steam / 3);      // CAMÉRAS : vapeur moins fournie pendant un plan de crash
         steam = Math.max(steam, Math.min(1, dm.steam / 3));
         while (b.eSt >= 1) {
           b.eSt -= 1;
@@ -1240,17 +1504,89 @@ export class Crash {
     }
     this.stopT = arret ? (this.stopT || 0) + dtReal : 0;
     // tout est arrêté : avant le fondu, un gros plan fixe sur la tôle, là où les voitures sont encastrées
-    if (arret && this.stopT > 0.35 && !this.grosVu && this.cam.on && this.slowHold <= 0) {
+    // >>> CARAMBOLAGE l'accident n'est pas fini tant que la réaction en chaîne continue autour de l'épave du joueur ; une fois notre voiture
+    // arrêtée depuis quatre secondes, seul un choc certain et tout proche le prolonge encore
+    const vive = this.chaineVive(arret && this.stopT > 4.0);
+    // <<< CARAMBOLAGE
+    // >>> CAMÉRAS notre voiture est arrêtée mais ça tape encore ailleurs : la caméra y va ; le gros plan final attend que tout soit calme
+    if (this.cam.gel) this.grosT = (this.grosT || 0) + dtReal;
+    if (arret && vive && this.stopT > 0.5 && this.cam.on && !this.cam.temoin && !this.cam.suit && this.cam.since > 1.5 && this.nCuts < 12 && this.cam.ailleurs()) this.nCuts++;
+    if (this.grosVu && !this.cam.gel && this.grosT < 1.2 && this.cam.since > 1.2 && (this.nGros || 0) < 2) this.grosVu = false;      // gros plan interrompu aussitôt : il reviendra, une fois
+    if (arret && this.stopT > 0.35 && !this.grosVu && this.cam.on && this.slowHold <= 0 && !vive && !this.cam.gel && !this.cam.suit && !(this.cam.temoin && this.cam.since < 1.2)) {
+      this.grosT = 0; this.nGros = (this.nGros || 0) + 1;
+    // <<< CAMÉRAS
       this.grosVu = true;
       let O = null, best = 4.6;
       for (const b of this.bodies) { const g = Math.hypot(b.s - pb.s, b.d - pb.d); if (g < best && Math.abs(b.y - pb.y) < 1.2) { best = g; O = b; } }
       const R = pb.R, lz = pb.dm.front >= pb.dm.rear ? 1.5 : -1.6;
       const fs = O ? (pb.s + O.s) * 0.5 : pb.s + R[8] * lz, fd = O ? (pb.d + O.d) * 0.5 : pb.d + R[2] * lz;
       if (Math.abs(fd) < 7 && this.cam.gros(fs, fd, pb.y - HC + 0.7)) this.stats.coupes++;
+      else if (Math.abs(fd) >= 7 && Math.abs(fd) < 16 && this.cam.travelling(fs, fd, pb.y - HC + 0.7)) this.stats.coupes++;      // CAMÉRAS : épave sortie de la route, travelling depuis le bord de la chaussée
+      else { this.grosT = 9; if (this.cam.since > 1.5 && !this.cam.temoin && this.cam.relance()) this.nCuts++; }      // CAMÉRAS : pas de gros plan possible ici, on change au moins d'angle pour finir
     }
     if (!arret) this.grosVu = this.grosVu && this.stopT > 0;
-    if ((arret && this.stopT > (hs ? 2.7 : 1.3) && this.slowHold <= 0) || this.tDyn > 11) { this.fadePhase = 1; this.stopT = 0; }
+    // >>> CARAMBOLAGE tant que la chaîne continue, pas de fondu (vive, calculé plus haut) ; et le gros plan final a le temps de tourner
+    const grosFini = !this.cam.on || (this.grosVu && (this.grosT > 2.5 || (!this.cam.gel && this.grosT >= 1.2))) || (this.stopT > 7 && !this.cam.gel);
+    if ((arret && this.stopT > (hs ? 2.7 : 1.3) && this.slowHold <= 0 && !vive && grosFini) || this.tDyn > (vive ? 13 : 11)) { this.fadePhase = 1; this.stopT = 0; }
+    // <<< CARAMBOLAGE
   }
+
+  // >>> CARAMBOLAGE
+  // La réaction en chaîne continue-t-elle près du joueur ? Un choc sérieux tout récent, une épave qui glisse encore vite,
+  // ou une voiture qui arrive sur le tas sans pouvoir s'arrêter.
+  // strict : on ne compte plus que ce qui est certain et tout proche (une voiture qui tapera dans la seconde, même en freinant à fond).
+  chaineVive(strict) {
+    if (this.tReal - (this.tChoc === undefined ? -9 : this.tChoc) < (strict ? 0.9 : 1.4)) return true;
+    const pb = this.pb;
+    if (!strict) for (const b of this.bodies) if (!b.sleep && Math.abs(b.s - pb.s) < 60 && Math.hypot(b.vs, b.vd) > 5) return true;
+    for (const c of this.world.traffic) {
+      if (c.body || c.cur < 7 || !(c.ttc < (strict ? 1.1 : 2.2)) || this.tSim - c.obsT > 0.1 || Math.abs(c.s - pb.s) > 90) continue;
+      if (!strict) return true;
+      const hz = c.obs && (c.obs.body || c.obs), clos = c.cur - (hz && hz.q ? hz.vs * c.dir : 0);
+      if (clos > 5 && clos * clos - 17 * c.ttc * clos > 16) return true;
+    }
+    return false;
+  }
+  // <<< CARAMBOLAGE
+
+  // >>> CAMÉRAS
+  // La caméra devance les chocs. Une voiture arrive sur le tas et ne pourra pas s'arrêter : on coupe sur elle un instant avant qu'elle
+  // ne tape, et le ralenti s'installe en rampe juste avant le choc. Même rampe pour le tout premier choc du joueur, encore au volant.
+  guette() {
+    const C = this.cam, pb = this.pb, w = this.world, p = w.p;
+    if (!this.playerDyn) {
+      if (p.v < 18 || this.slowHold > 0.1) return;
+      // le joueur va percuter l'arrière ou l'avant d'une voiture dans son couloir : le temps commence à ralentir quelques images avant
+      for (const c of w.traffic) {
+        const g = c.s - p.s, clos = p.v - c.cur * c.dir;
+        if (g < 4.9 || g > 16 || Math.abs(c.d - p.d) > 1.25 || clos < 9 || (g - 4.9) / clos > 0.13) continue;
+        this.slowHold = 0.2; this.slowTarget = 0.42;
+        return;
+      }
+      return;
+    }
+    if (!C.on) return;
+    let X = null, tb = 1e9, sv = 0;
+    for (const c of w.traffic) {
+      if (c.body || !(c.ttc < 0.8) || this.tSim - c.obsT > 0.05 || !c.obs || Math.abs(c.s - pb.s) > 75) continue;
+      const hz = c.obs.body || c.obs;
+      if (!hz.q) continue;                                   // ce qu'il a devant lui doit être une épave, ou notre voiture
+      const clos = c.cur - hz.vs * c.dir;
+      // il ne s'arrêtera pas : même en freinant à fond il arrive à plus de 25 km/h
+      if (clos < 9 || clos * clos - 18 * c.ttc * clos < 49) continue;
+      if (c.ttc < tb) { tb = c.ttc; X = c; sv = clos; }
+    }
+    if (!X) return;
+    const hz = X.obs.body || X.obs, T = C.temoin, reel = tb / Math.max(this.ts, 0.15);
+    // rampe d'entrée du ralenti : à un cinquième de seconde du choc, si c'est ce choc-là que la caméra regarde
+    const regarde = T ? (T.A === X || T.B === X || (T.A.body || T.A) === hz || (T.B.body || T.B) === hz) : (hz === pb || Math.hypot(hz.s - pb.s, hz.d - pb.d) < 9);
+    if (regarde && reel < 0.22 && this.slowHold < 0.3 && this.slowRun < 6.5) { this.slowHold = 0.3; this.slowTarget = 0.36; }
+    // coupe en avance : entre une demi-seconde et une seconde avant le choc
+    if (reel < 0.4 || reel > 1.0 || C.since < 1.4 || this.nCuts >= 12 || this.tReal - (this.tAvant || -9) < 2.0) return;
+    if ((T && T.avant && !T.choc) || (C.suit && C.suit.on && C.suit.t < 0.7) || Math.abs(hz.d) > 8) return;
+    if (C.devancer(X, hz, tb)) { this.nCuts++; this.stats.coupes++; this.stats.anticipes = (this.stats.anticipes || 0) + 1; this.tAvant = this.tReal; }
+  }
+  // <<< CAMÉRAS
 
   // Remet la voiture du joueur sur ses roues, dans une file libre.
   replace() {
@@ -1270,6 +1606,8 @@ export class Crash {
     setUpright(pb, 0);
     pb.wPrev.fill(NaN); pb.lkX = NaN; pb.wOff.fill(0); pb.hors = false;
     this.tDyn = 0; this.calm = 0; this.stopT = 0; this.redresse = false; this.hs = false; this.grosVu = false;
+    this.nGros = 0;      // CAMÉRAS
+    pb.gele = false; pb.nDes = 0;      // CARAMBOLAGE
     this.cam.stop();
     // la fumée du crash se dissipe vite pour que la voiture reparte dans un air dégagé
     { const P = this.P; for (let i = 0; i < P.n; i++) if (P.kind[i] === 3) { const k = Math.min(1, 0.55 / Math.max(P.life[i], 1e-3)); P.life[i] *= k; P.max[i] *= k; } }
@@ -1507,6 +1845,9 @@ export class Crash {
         if (!n) continue;
         if (grp === 1 && !soft) soft = this.depthCopy();
         if (!bound) { setCommon(this.pFx); gl.bindVertexArray(this.fxVao.va); gl.bindBuffer(gl.ARRAY_BUFFER, this.fxVao.ib); bound = true; }
+        // >>> CAMÉRAS pendant un plan de crash la fumée est plus légère, et s'efface de plus loin devant l'objectif : on voit la tôle à travers
+        if (grp === 1) this.pFx.set('uFum', this.cam.on ? 0.66 : 1, this.cam.on ? 2.0 : 1.2, this.cam.on ? 7.5 : 5.5);
+        // <<< CAMÉRAS
         if (grp === 1 && soft) {
           gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, soft.tex);
           this.pFx.set('uDepth', 7); this.pFx.set('uSoft', 1 / soft.w, 1 / soft.h, 1);

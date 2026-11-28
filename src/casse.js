@@ -6,7 +6,7 @@
 // - Les passants percutés sont confiés à world.projeter. Le rez-de-chaussée des immeubles casse : vitrines, murs éventrés, auvents.
 // Tout vit dans le repère de la route (abscisse s, écart d, hauteur y). Les fichiers existants n'appellent ce module que par des blocs « CASSE ».
 import { Program } from './glx.js';
-import { MORCEAU_VS, MORCEAU_FS, GRAIN_VS, GRAIN_FS, ORNIERE_VS, ORNIERE_FS } from './sh_casse.js';
+import { MORCEAU_VS, MORCEAU_FS, GRAIN_VS, GRAIN_FS, ORNIERE_VS, ORNIERE_FS, /* ARBRES */ OMBRE_VS, OMBRE_FS } from './sh_casse.js';
 import { palmMesh } from './meshes.js';
 import { jctDist } from './world.js';
 import { HC } from './crash_phys.js';
@@ -21,6 +21,15 @@ const V_SAUT = 19;                                            // vitesse à part
 const MURET_HAUT = 0.54;                                      // dessus du muret
 const MAXM = 460, MSTR = 20, MAXG = 1500, GSTR = 16, MAXO = 640, MAXCHUS = 28;
 const SABLE = [0.52, 0.44, 0.365], MOUILLE = [0.30, 0.25, 0.20];
+// >>> ARBRES palmiers abattus : instances (28 flottants, voir PALM_VS), palmes détachées, ombres au sol
+const PSTR = 28, MAXPALMES = 36, OSTR = 20, MAXOMBRES = 360;
+const ECLAT = 0.20;                                           // demi-hauteur de la zone d'éclats autour de la cassure (comme ECL dans sh_objects.js)
+const RAYONS = [0.24, 0.19, 0.16, 0.14, 0.32];                // appuis le long du tronc couché, du bout cassé à la couronne (elle repose sur ses palmes)
+const DUR = [0.50, 0.46, 0.40];                               // poussière d'un sol dur
+// produit de deux quaternions (x, y, z, w) : b d'abord, puis a
+const qmul = (a, b, o) => { const ax = a[0], ay = a[1], az = a[2], aw = a[3], bx = b[0], by = b[1], bz = b[2], bw = b[3];
+  o[0] = aw * bx + ax * bw + ay * bz - az * by; o[1] = aw * by - ax * bz + ay * bw + az * bx; o[2] = aw * bz + ax * by - ay * bx + az * bw; o[3] = aw * bw - ax * bx - ay * by - az * bz; return o; };
+// <<< ARBRES
 
 // Barème. pts : points ; nom : libellé affiché ; m : masse (kg), un objet de 300 kg ou plus freine et abîme la voiture ;
 // vMin : en dessous de cette vitesse l'objet résiste ; perte : part de vitesse perdue ; mat : matière (éclats et bruit).
@@ -94,6 +103,11 @@ export class Casse {
     this.GF = ['s', 'kind', 'pose', 'd', 'y', 'vs', 'vd', 'vy', 'life', 'max', 'size', 'grow', 'r', 'g', 'b', 'a', 'rot', 'vrot', 'gy', 'lum'];
     this.Or = new Float64Array(MAXO * 8); this.nOr = 0; this.orTete = 0;
     this.chus = [];                       // palmiers abattus
+    // >>> ARBRES
+    this.palmes = [];                     // palmes détachées, qui planent puis restent au sol
+    this.aBuf = new Float32Array(Math.max(MAXCHUS, MAXPALMES) * PSTR); this.sBuf = new Float32Array(MAXOMBRES * OSTR); this.nOmb = 0;
+    this._q1 = [0, 0, 0, 1]; this._q2 = [0, 0, 0, 1]; this._q3 = [0, 0, 0, 1]; this._b = {};
+    // <<< ARBRES
     this.jets = [];                       // geysers des bornes à incendie
     this.mBuf = new Float32Array(MAXM * MSTR); this.gBuf = new Float32Array(MAXG * GSTR); this.oBuf = new Float32Array(MAXO * 8); this.pBuf = new Float32Array(MAXCHUS * 12);
     this.initGL();
@@ -631,7 +645,17 @@ export class Casse {
     const w = this.world, p = w.p, v = Math.hypot(vs, vd), ux = v > 0.1 ? vs / v : 1, uy = v > 0.1 ? vd / v : 0;
     const cote = (r >= 0 ? 1 : -1) * (1.2 + this.rnd() * 2.2 + v * 0.04), k = 0.95 + this.rnd() * 0.25;
     const s = e.sn === undefined ? e.s : e.sn, d = e.d, y = e.y, vel = e.vel || 0;
-    if (!w.projeter(e.k, vs * k - uy * cote, vd * k + ux * cote, clamp(2.6 + v * 0.11, 3, 7.5))) return;
+    // >>> MANNEQUIN le coup décide de la vrille : pris de face, il est fauché aux jambes et culbute (une fois sur trois, par-dessus le toit) ;
+    // pris par un coin de la caisse ou par son flanc, il part en toupie sur le côté
+    const lat = clamp(r / DW, -1, 1), bord = Math.abs(lat);
+    const lon = (s - p.s) * ux + (d - p.d) * uy, flanc = voiture && lon < DL - 0.7 ? 1 : 0;       // touché par le côté de la voiture, pas par son nez
+    const coin = Math.max(flanc, clamp((bord - 0.45) / 0.4, 0, 1)), h1 = (e.seed * 977.13 + (e.k % 97) * 0.618) % 1, h2 = (h1 * 31.7) % 1;
+    const toit = voiture && !coin && v > 9 && h1 < 0.36;
+    const kf = toit ? 0.74 + 0.12 * h2 : k * (1 - 0.18 * coin), kc = cote * (toit ? 0.25 : 1 + 0.45 * coin);
+    // (avance : le passant, repéré un peu à l'intérieur du nez de la voiture, repart de devant le pare-chocs)
+    const choc = { ns: ux, nd: uy, v, bas: 1 - 0.7 * coin, cote: (lat >= 0 ? 1 : -1) * (0.15 * bord + 0.85 * coin), avance: voiture && !flanc ? clamp(DL + 0.3 - lon, 0, 0.9) : 0 };
+    if (!w.projeter(e.k, vs * kf - uy * kc, vd * kf + ux * kc, toit ? clamp(3 + v * 0.1, 4.5, 6.8) : clamp(2.6 + v * 0.11, 3, 7.5), choc)) return;
+    // <<< MANNEQUIN
     this.stats.passants++;
     const coureur = Math.abs(vel) > 2.2;
     this.score.casse(coureur ? 600 : d > 21 && !vel ? 400 : 500, coureur ? 'Jogger' : d > 21 && !vel ? 'Sunbather' : 'Pedestrian');
@@ -704,7 +728,7 @@ export class Casse {
   effets(o, vs, vd) {
     const T = o.T, s = o.cs, d = o.cd, g = this.sol(s, d), V = Math.hypot(vs, vd), k = clamp(V / 30, 0.15, 1), snd = this.sound;
     const gros = clamp((o.hs + o.hd) * 0.6, 0.4, 2.5);
-    if (T.mat === 'bois') { this.copeaux(s, g + 0.6, d, Math.floor(6 + gros * 6), [0.36, 0.26, 0.17], vs, vd); this.poussiere(s, g + 0.4, d, Math.floor(2 + gros * 2), [0.50, 0.44, 0.36], vs * 0.2, vd * 0.2); }
+    if (T.mat === 'bois') { this.copeaux(s, g + 0.6, d, Math.floor(6 + gros * 6), [0.36, 0.26, 0.17], vs, vd, 0, /* ARBRES échardes */ 0.25); this.poussiere(s, g + 0.4, d, Math.floor(2 + gros * 2), [0.50, 0.44, 0.36], vs * 0.2, vd * 0.2); }
     else if (T.mat === 'pierre') { this.copeaux(s, g + 0.4, d, 10, [0.42, 0.39, 0.35], vs, vd); this.poussiere(s, g + 0.4, d, 4, [0.55, 0.51, 0.46], vs * 0.2, vd * 0.2); }
     else if (T.mat === 'plante') this.copeaux(s, g + 0.6, d, 18, [0.06, 0.11, 0.03], vs, vd, 2.5);
     else if (T.mat === 'verre') this.verre(s, g + 1.2, d, 24, vs * 0.4, 3, vd * 0.4);
@@ -735,47 +759,307 @@ export class Casse {
       if (!this.marques.has(q.k)) { this.marques.set(q.k, { i, v: w.palmTable[i], s: q.s }); w.palmTable[i] = 0; this.majTable(); }
       if (row === 0) for (const o of this.liste) if (!o.parti && o.type === 'guirlande' && Math.abs(o.cs - q.s) < 9) this.casser(o, 0, 0, q.s, q.d);
     }
-    // il tombe vers l'avant, un peu du côté opposé au point touché
-    const p = de || w.p, r = -(q.s - p.s) * sy + (q.d - p.d) * cy, an = Math.atan2(sy, cy) + clamp(r, -1, 1) * 0.5 + (this.rnd() - 0.5) * 0.3;
-    const ds = Math.cos(an), dd = Math.sin(an), gb = this.sol(q.s + ds * q.h, q.d + dd * q.h);
-    if (this.chus.length >= MAXCHUS) this.chus.shift();
-    this.chus.push({ s: q.s, d: q.d, y: q.y, h: q.h, rot: q.rot, lx: q.lx, lz: q.lz, sc: q.sc, ds, dd, ang: 0.02, w: clamp(v * 0.035, 0.35, 1.5), max: Math.acos(clamp((gb - q.y + 0.35) / q.h, -0.4, 0.4)), gb, pose: false, rebond: false });
-    this.copeaux(q.s, q.y + 0.5, q.d, 12, [0.30, 0.25, 0.19], v * cy, v * sy);
-    this.copeaux(q.s, q.y + q.h, q.d, 14, [0.07, 0.12, 0.03], v * cy * 0.2, v * sy * 0.2, 2.2);
+    // >>> ARBRES le tronc casse à la hauteur du choc, laisse une souche et tombe pour de bon (voir tomber) : plus de pivot d'un bloc autour du pied
+    this.tomber(q, cy, sy, v, de);
+    // <<< ARBRES
     this.score.casse(TYPES.palmier.pts, TYPES.palmier.nom);
     this.sound.event('choc', clamp(0.35 + v / 60, 0.4, 0.8));
     this.stats.casses++; this.stats.palmiers++; this.stats.parType.palmier = (this.stats.parType.palmier || 0) + 1;
+  }
+  // >>> ARBRES chute des palmiers
+  // Le tronc casse à hauteur de pare-chocs et laisse une souche déchiquetée. À petite vitesse la voiture le pousse devant elle : il bascule vers
+  // l'avant en glissant vers le coin du pare-chocs, puis lui échappe (touché du bord, ou par une épave, il pivote sur ses fibres et s'arrache
+  // en tombant, ou reste accroché à sa souche). Fauché à vive allure, son pied part avec ce qui le frappe, passe par-dessus le capot,
+  // la couronne reste en arrière et il retombe à la renverse, en s'écartant de l'axe du choc.
+  // Le morceau qui tombe est une barre rigide dans un plan vertical de cap az : centre de masse (cs, cd, cy), inclinaison th depuis la verticale,
+  // vitesses vx (dans le plan), vy, vz (en travers), rotations w (bascule), wz (lacet), wphi (roulis sur lui-même).
+  tomber(q, cy, sy, v, de) {
+    const p = de || this.world.p, rnd = () => this.rnd();
+    const hc = clamp(0.45 + (rnd() - 0.5) * 0.14, 0.38, 0.56), hN = hc / q.h;
+    const r = -(q.s - p.s) * sy + (q.d - p.d) * cy;                    // écart du tronc à l'axe de ce qui le frappe
+    const cote = Math.abs(r) < 0.06 ? (rnd() < 0.5 ? -1 : 1) : r > 0 ? 1 : -1, bord = Math.min(1, Math.abs(r) / DW);
+    const cap = Math.atan2(sy, cy), fauche = v > (de ? 15 : 22) + rnd() * 5;
+    // forme au repos, comme dans PALM_VS : du bout cassé au sommet
+    const bow = 0.75 * hN * (1 - hN), cb = Math.cos(q.rot * 5), sb = Math.sin(q.rot * 5), e = Math.pow(hN, 1.7);
+    const b0x = q.lx * e + cb * bow, b0z = q.lz * e + sb * bow, ax = q.lx - b0x, ay = q.h - hc, az = q.lz - b0z, L = Math.hypot(ax, ay, az);
+    const nq = 1 / Math.hypot(az / L, ax / L, 1 + ay / L);
+    // ventre du tronc par rapport à sa corde, à mi-longueur : couché, il roule jusqu'à le poser à plat
+    const hm = (hN + 1) / 2, em = Math.pow(hm, 1.7), bm = 0.75 * hm * (1 - hm), dvx = q.lx * em + cb * bm - (b0x + ax * 0.5), dvz = q.lz * em + sb * bm - (b0z + az * 0.5);
+    const o = { s: q.s, d: q.d, y: q.y, h: q.h, rot: q.rot, lx: q.lx, lz: q.lz, sc: q.sc, hc, L, a: 0.56 * L, b: 0.44 * L, k2: 0.105 * L * L,
+      qa: [-az / L * nq, 0, ax / L * nq, (1 + ay / L) * nq], dev: Math.atan2(dvz, dvx), devM: Math.hypot(dvx, dvz), thR: this.world.road.at(q.s, this._a).th, graine: rnd(),
+      mode: 0, t: 0, az: 0, th: 0.03, w: 0, wPrev: 0, cs: q.s, cd: q.d, cy: q.y + hc + 0.56 * L, vx: 0, vy: 0, vz: 0, wz: 0, phi: 0, wphi: 0,
+      flex: 0, vflex: 0, arc: 0, varc: 0, crush: 0, vcrush: 0, cible: 0, shake: 1, trail: 0, parties: 0, noix: 0,
+      accroche: false, porte: false, plz: 0, plx: 0, pcote: cote, pglisse: 0, tp: 0, rip: 9, solC: q.y, calme: 0, tChocP: 9, tChocC: 9, chocs: 0, ecrase: false, sifflet: false, touche: 0, pose: false, loin: false };
+    if (fauche) {
+      // une impulsion au pied : le centre de masse suit de loin, la couronne part en arrière
+      const vb = clamp(0.45 * v, 5, 12.5) * (0.85 + 0.3 * rnd()), k = 1 / (1 + o.a * o.a / o.k2);
+      o.mode = 1; o.az = cap + Math.PI + cote * (rnd() - 0.35) * 0.5;
+      o.vx = -vb * k; o.w = vb * o.a / o.k2 * k; o.vy = 0.8 + 0.085 * v;
+      o.vz = (1.0 + 0.09 * v) * (0.45 + 0.5 * bord + 0.4 * rnd()) * cote * (sy * Math.sin(o.az) + cy * Math.cos(o.az));
+      o.wz = (rnd() - 0.5) * 0.5;
+    } else if (!de && bord < 0.78) {
+      // poussé par la voiture du joueur : le pivot est sur son pare-chocs (plz devant, plx en travers) et glisse vers le coin
+      o.porte = true; o.plz = (q.s - p.s) * cy + (q.d - p.d) * sy; o.plx = r; o.pglisse = (DW + 0.38 - Math.abs(r)) / 0.5;
+      o.az = cap + cote * (0.25 + 0.3 * bord + rnd() * 0.3);
+      o.w = 0.25 + 0.07 * v; o.rip = 0.95 + rnd() * 0.35;
+    } else {
+      o.az = cap + cote * (de ? 0.30 + 0.45 * bord + rnd() * 0.25 : 0.8 + rnd() * 0.5);
+      o.w = 0.22 + 0.055 * v;
+      o.accroche = rnd() < 0.45; o.rip = 0.8 + rnd() * 0.5;
+    }
+    // un mur là où la couronne tomberait : il tombe de l'autre côté
+    if (this.mur(q.s + Math.cos(o.az) * q.h * 0.7, q.d + Math.sin(o.az) * q.h * 0.7) >= 1.5) { o.az = -o.az; o.vz = -o.vz; }
+    o.vflex = -0.2 * o.w;
+    const st = Math.sin(o.th);
+    o.cs = q.s + Math.cos(o.az) * o.a * st; o.cd = q.d + Math.sin(o.az) * o.a * st; o.cy = q.y + hc + o.a * Math.cos(o.th);
+    if (this.chus.length >= MAXCHUS) this.chus.shift();
+    this.chus.push(o);
+    this.eclatsChoc(o, cy, sy, v, cote);
+  }
+  // Au moment du choc : plaques d'écorce et échardes du cœur, copeaux, poussière ; la couronne secouée lâche des feuilles, une ou deux palmes et quelques noix.
+  eclatsChoc(o, cy, sy, v, cote) {
+    const rnd = () => this.rnd(), vs = v * cy, vd = v * sy, y0 = o.y + o.hc, k = Math.min(1, v / 12);
+    const loin = Math.abs(o.s - this.world.p.s) > 110;
+    if (!loin) {
+      for (let i = 0; i < 9; i++) {
+        const an = rnd() * 6.283, ecorce = i < 5, co = (rnd() < 0.8 ? cote : -cote) * (1.2 + rnd() * 4.5) * k, tr = 0.2 + rnd() * 0.5, g = 0.8 + rnd() * 0.4;
+        this.morceau(o.s + Math.cos(an) * 0.2, y0 + (rnd() - 0.4) * 0.5, o.d + Math.sin(an) * 0.2, ecorce ? 0.05 + rnd() * 0.07 : 0.018 + rnd() * 0.02, ecorce ? 0.10 + rnd() * 0.16 : 0.16 + rnd() * 0.24, ecorce ? 0.014 : 0.018 + rnd() * 0.015, 12,
+          (ecorce ? 0.26 : 0.60) * g, (ecorce ? 0.22 : 0.47) * g, (ecorce ? 0.17 : 0.28) * g, rnd(), vs * tr - sy * co + Math.cos(an) * 1.5, 1.2 + rnd() * 3.8 + v * 0.05, vd * tr + cy * co + Math.sin(an) * 1.5, 12);
+      }
+      this.copeaux(o.s, y0 + 0.1, o.d, 10, [0.30, 0.25, 0.19], vs, vd, 0, 0.25);
+      this.copeaux(o.s, y0 + 0.1, o.d, 9, [0.62, 0.50, 0.31], vs, vd, 0, 0.25);
+      this.poussiere(o.s, y0, o.d, 4, o.d > 19.6 ? SABLE : DUR, vs * 0.2, vd * 0.2);
+      this.detacher(o, 1 + (rnd() < 0.5 ? 1 : 0), 0.6);
+      this.noix(o, 2 + Math.floor(rnd() * 2), 1.2);
+    }
+    this.copeaux(o.s, o.y + o.h, o.d, loin ? 3 : 11, [0.07, 0.12, 0.03], vs * 0.1, vd * 0.1, 2.2);
+    this.sound.play('choc_leger_2', { gain: loin ? 0.15 : 0.55, rate: 1.5 + rnd() * 0.3, dans: 0.02 });       // le bois qui craque (le choc lui-même est joué par abattre)
+    this.sound.play('debris', { gain: 0.25, rate: 1.1 + rnd() * 0.2, dans: 0.1 });
+  }
+  // Sommet du tronc qui tombe (là où s'attache la couronne) et sol dessous.
+  cime(q, o) {
+    const st = Math.sin(q.th);
+    o.s = q.cs + Math.cos(q.az) * q.b * st; o.d = q.cd + Math.sin(q.az) * q.b * st; o.y = q.cy + q.b * Math.cos(q.th); o.g = this.sol(o.s, o.d);
+    o.vx = q.vx + q.w * q.b * Math.cos(q.th); o.vy = q.vy - q.w * q.b * st;
+    return o;
+  }
+  // Des palmes se détachent de la couronne : elles planent en se balançant, se posent, puis s'effacent.
+  detacher(q, n, force) {
+    const c = this.cime(q, this._b), rnd = () => this.rnd(), us = Math.cos(q.az), ud = Math.sin(q.az);
+    for (let i = 0; i < n; i++) {
+      if (this.palmes.length >= MAXPALMES) this.palmes.shift();
+      const an = rnd() * 6.283, sp = (1 + rnd() * 3) * force;
+      this.palmes.push({ s: c.s + Math.cos(an) * 1.2, d: c.d + Math.sin(an) * 1.2, y: Math.max(c.y + (rnd() - 0.3) * 1.2, c.g + 0.6), g: c.g,
+        vs: us * c.vx * 0.5 + Math.cos(an) * sp, vd: ud * c.vx * 0.5 + Math.sin(an) * sp, vy: c.vy * 0.3 + (1 + rnd() * 3) * force,
+        cap: an + (rnd() - 0.5), wcap: (rnd() - 0.5) * 1.6, amp: 0.32 + rnd() * 0.3, om: 2.2 + rnd() * 1.2, ph: rnd() * 6.283, t: 0, tang: 0, roul: 0,
+        sc: q.sc * (0.75 + rnd() * 0.3), vie: 16 + rnd() * 8, pose: false, graine: rnd() });
+    }
+    q.parties = Math.min(0.34, q.parties + n / 38);
+  }
+  // Des noix de coco tombent de la couronne.
+  noix(q, n, force) {
+    const c = this.cime(q, this._b), rnd = () => this.rnd(), us = Math.cos(q.az), ud = Math.sin(q.az);
+    for (let i = 0; i < n; i++) {
+      const an = rnd() * 6.283, sp = (0.4 + rnd() * 2.2) * force, rr = 0.095 + rnd() * 0.03, verte = rnd() < 0.4, g = 0.85 + rnd() * 0.3;
+      this.morceau(c.s + Math.cos(an) * 0.3, Math.max(c.y - 0.3, c.g + 0.3), c.d + Math.sin(an) * 0.3, rr, rr, rr, 15, 0.15 * g, (verte ? 0.17 : 0.095) * g, (verte ? 0.05 : 0.045) * g, rnd(),
+        us * c.vx * 0.6 + Math.cos(an) * sp, c.vy * 0.4 + rnd() * 1.6 * force, ud * c.vx * 0.6 + Math.sin(an) * sp, 16);
+    }
+  }
+  // Ce qui porte le tronc en (s, d) : le sol, un muret ou un garde-corps.
+  appui(s, d) {
+    let g = this.sol(s, d);
+    if (d > 19.2 || d < -13.4) { const m = this.mur(s, d); if (m > 0 && m < 1.5) g += m; }
+    return g;
+  }
+  // Un pas de la chute d'un tronc.
+  pasTronc(q, h) {
+    const us = Math.cos(q.az), ud = Math.sin(q.az), a = q.a, b = q.b, k2 = q.k2;
+    if (q.mode === 0) {
+      // charnière : le tronc pivote de plus en plus vite sur ses fibres, au sommet de la souche — ou sur le pare-chocs de la voiture qui le pousse
+      let ps = q.s, pd = q.d, py = q.y + q.hc, pvs = 0, pvd = 0, lache = false;
+      if (q.porte) {
+        const p = this.world.p, c = this.crash, cy = Math.cos(p.yaw), sy = Math.sin(p.yaw);
+        q.tp += h;
+        if (q.tp > 0.08 && Math.abs(q.plx) < DW + 0.38) q.plx += q.pcote * q.pglisse * h;
+        ps = p.s + cy * q.plz - sy * q.plx; pd = p.d + sy * q.plz + cy * q.plx; py = this.sol(ps, pd) + q.hc; pvs = p.v * cy; pvd = p.v * sy;
+        lache = c.playerDyn || c.fadePhase || p.v < 1.5 || q.th > q.rip || q.tp > 2.2;
+      }
+      q.w += G * a * Math.sin(q.th) / (k2 + a * a) * h;
+      q.th += q.w * h;
+      let st = Math.sin(q.th), ct = Math.cos(q.th);
+      const pose = () => { q.cs = ps + us * a * st; q.cd = pd + ud * a * st; q.cy = py + a * ct; q.vx = pvs * us + pvd * ud + a * q.w * ct; q.vz = -pvs * ud + pvd * us; q.vy = -a * q.w * st; };
+      const g = this.appui(ps + us * q.L * st, pd + ud * q.L * st) + RAYONS[4];
+      if (py + q.L * ct < g && q.w > 0) {
+        // la couronne touche le sol
+        const vi = q.w * q.L * Math.abs(st);
+        pose();
+        if (vi > 1.4 || !q.ecrase) this.chocSol(q, b, vi);
+        if (q.accroche) {
+          q.th = Math.acos(clamp((g - py) / q.L, -1, 1)); st = Math.sin(q.th); ct = Math.cos(q.th);
+          if (vi > 1.4) q.w = -q.w * 0.2; else { q.w = 0; q.mode = 2; }
+        } else q.mode = 1;
+      } else if (lache || (!q.accroche && !q.porte && q.th > q.rip)) q.mode = 1;      // les fibres lâchent, ou le tronc échappe à la voiture
+      pose();
+      if (q.mode === 2) q.vx = q.vy = q.vz = 0;
+      q.porte = q.porte && q.mode === 0;
+      q.touche = q.mode === 2 ? 3 : 1;
+      return;
+    }
+    q.vy -= G * h;
+    q.cs += (q.vx * us - q.vz * ud) * h; q.cd += (q.vx * ud + q.vz * us) * h; q.cy += q.vy * h;
+    q.th += q.w * h; q.az += q.wz * h;
+    // appuis le long du tronc (du bout cassé à la couronne), plus la souche s'il passe au-dessus : impulsions, frottement, puis on ressort du sol
+    let touche = 0, impP = 0, rP = 0, impC = 0;                // chocs les plus forts de ce pas : côté pied, côté couronne
+    for (let it = 0; it < 2; it++) for (let j = 0; j < 6; j++) {
+      const st = Math.sin(q.th), ct = Math.cos(q.th);
+      let r, g, rad;
+      if (j < 5) { r = -a + q.L * j / 4; rad = RAYONS[j]; g = this.appui(q.cs + us * r * st, q.cd + ud * r * st); }
+      else {
+        if (Math.abs(st) < 0.2) continue;
+        const zs = -(q.s - q.cs) * ud + (q.d - q.cd) * us;
+        r = ((q.s - q.cs) * us + (q.d - q.cd) * ud) / st;
+        if (Math.abs(zs) > 0.34 || r < -a * 0.85 || r > b) continue;
+        g = q.y + q.hc - ECLAT * 0.45; rad = 0.19;
+      }
+      const rx = r * st, ry = r * ct, pen = g + rad - (q.cy + ry);
+      if (pen <= 0) continue;
+      touche |= r < 0 ? 1 : 2;
+      const mn = 1 / (1 + rx * rx / k2), pvy = q.vy - q.w * rx;
+      if (pvy < 0) {
+        const jn = -pvy * mn * (pvy < -1.2 ? (j === 4 ? 1.12 : 1.28) : 1);
+        q.vy += jn; q.w -= rx * jn / k2;
+        const jt = clamp(-(q.vx + q.w * ry) / (1 + ry * ry / k2), -0.75 * jn, 0.75 * jn);
+        q.vx += jt; q.w += ry * jt / k2;
+        q.vz += clamp(-q.vz, -0.75 * jn, 0.75 * jn);
+        q.wz *= Math.max(0, 1 - jn * 0.25);
+        if (r > b * 0.5) impC = Math.max(impC, -pvy); else if (-pvy > impP) { impP = -pvy; rP = r; }
+      }
+      q.cy += pen * mn; q.th -= rx * pen * mn / k2;
+    }
+    q.touche = touche;
+    if (impC > 1.4 && q.tChocC > 0.15) this.chocSol(q, b, impC);
+    if (impP > 1.4 && q.tChocP > 0.15) this.chocSol(q, rP, impP);
+    if (touche === 3) {
+      // couché : il glisse encore un peu, puis se pose
+      const f = Math.exp(-h * 3.5);
+      q.vx *= f; q.vz *= f; q.wz *= f; q.w *= Math.exp(-h * 1.5);
+      if (Math.abs(q.vy) < 0.5 && Math.abs(q.w) * q.L < 0.6 && Math.abs(q.vx) + Math.abs(q.vz) < 0.5) q.calme += h; else q.calme = 0;
+      if (q.calme > 0.25) { q.mode = 2; q.vx = q.vy = q.vz = q.w = q.wz = 0; }
+    } else q.calme = 0;
+  }
+  // Le tronc heurte le sol à la distance r de son centre de masse, à la vitesse vi : il se cambre, la couronne s'écrase, et selon le sol
+  // une gerbe de poussière, de sable ou d'eau jaillit de part et d'autre. Au premier choc de la couronne : feuilles, palmes, noix, et ce qui était dessous casse.
+  chocSol(q, r, vi) {
+    const p = this.world.p, rnd = () => this.rnd(), us = Math.cos(q.az), ud = Math.sin(q.az), st = Math.sin(q.th);
+    const cime = r > q.b * 0.5, fort = clamp(vi / 9, 0.15, 1), dist = Math.abs(q.s - p.s);
+    if (cime) q.tChocC = 0; else q.tChocP = 0;
+    q.chocs++;
+    q.varc += vi * (cime ? 0.012 : 0.007); q.shake = Math.max(q.shake, 0.35 + 0.65 * fort);
+    q.wphi += (rnd() - 0.5) * vi * 0.3;
+    if (cime) { q.cible = 1; q.vcrush += vi * 0.45; }
+    if (dist > 110) { q.ecrase = true; return; }
+    // gerbe : le long de la partie qui touche, projetée de chaque côté du tronc
+    const r0 = cime ? q.b * 0.35 : -q.a, r1 = cime ? q.b + 1.5 * q.sc : -q.a * 0.4;
+    const mou = this.surface(q.cs + us * (r0 + r1) * 0.5 * st, q.cd + ud * (r0 + r1) * 0.5 * st) > 0, n = q.chocs > 5 ? 0 : Math.floor((3 + fort * (cime ? 7 : 3)) * (mou ? 1.9 : 1));
+    for (let i = 0; i < n; i++) {
+      const rr = r0 + (r1 - r0) * rnd(), ps = q.cs + us * rr * st, pd = q.cd + ud * rr * st, g = this.sol(ps, pd), surf = this.surface(ps, pd);
+      const sg = rnd() < 0.5 ? -1 : 1, sp = (1.5 + rnd() * 3.5) * (0.5 + fort), ks = 0.85 + rnd() * 0.3;
+      const C = surf === 3 ? [0.80, 0.86, 0.90] : surf === 2 ? MOUILLE : surf === 1 ? SABLE : DUR;
+      this.grain(0, ps, g + 0.2, pd, -ud * sg * sp + us * rnd() * 2, 0.4 + rnd() * (surf ? 2.6 : 1.4) * fort, us * sg * sp + ud * rnd() * 2, 0.9 + rnd() * 0.9, (0.35 + rnd() * 0.45) * (0.7 + 0.6 * fort) * (surf ? 1.5 : 1),
+        C[0] * ks, C[1] * ks, C[2] * ks, surf ? 0.55 : 0.18, 1.5 + rnd() * 1.2, surf === 3 ? 0.6 : 0.3);
+      if (surf) for (let k = 0; k < 5; k++) this.grain(1, ps, g + 0.08, pd, -ud * sg * sp * (0.6 + rnd() * 1.6) + (rnd() - 0.5) * 3, 2 + rnd() * (3 + 7 * fort), us * sg * sp * (0.6 + rnd() * 1.6) + (rnd() - 0.5) * 3,
+        0.5 + rnd() * 0.6, surf === 3 ? 0.03 + rnd() * 0.04 : 0.02 + rnd() * 0.025, surf === 3 ? 0.85 : C[0] * 1.1, surf === 3 ? 0.92 : C[1] * 1.1, surf === 3 ? 0.96 : C[2] * 1.1, 0.9, 0, surf === 3 ? 1 : 0.2);
+      else if (i % 3 === 0) { const gr = 0.34 + rnd() * 0.12; this.grain(3, ps, g + 0.1, pd, -ud * sg * sp, 1 + rnd() * 2.5, us * sg * sp, 5, 0.02 + rnd() * 0.03, gr, gr * 0.94, gr * 0.86, 1, 0, 0); }
+    }
+    const gain = clamp(1.1 - dist / 70, 0.12, 0.85) * (0.4 + 0.6 * fort);
+    if (cime && !q.ecrase) {
+      const c = this.cime(q, this._b);
+      this.copeaux(c.s + us * q.sc, c.g + 0.9, c.d + ud * q.sc, 18, [0.07, 0.12, 0.03], us * 3, ud * 3, 2.2);
+      this.copeaux(c.s, c.g + 0.5, c.d, 6, [0.115, 0.085, 0.045], us * 2, ud * 2, 1.8);
+      this.detacher(q, 3 + Math.floor(rnd() * 3), 1);
+      this.noix(q, 3 + Math.floor(rnd() * 3), 1.6); q.noix = 1;
+      this.sound.play('choc_moyen_1', { gain, rate: 0.6 });
+      this.sound.play('choc_leger_1', { gain: gain * 0.7, rate: 0.5, dans: 0.03 });       // le froissement des palmes
+      this.sound.play('debris', { gain: gain * 0.4, rate: 0.7, dans: 0.08 });
+      if (dist < 30) this.secousse = Math.max(this.secousse, 0.02 + 0.05 * fort);
+    } else {
+      this.sound.play(cime ? 'choc_leger_1' : 'choc_moyen_2', { gain: gain * 0.6, rate: cime ? 0.55 : 0.5 + rnd() * 0.1 });
+      if (dist < 30) this.secousse = Math.max(this.secousse, 0.03 * fort);
+    }
+    // ce qui se trouvait sous le tronc casse aussi (une fois, quand il s'abat)
+    if (!q.ecrase && (cime || Math.abs(st) > 0.9)) {
+      q.ecrase = true;
+      const bs = q.cs - us * q.a * st, bd = q.cd - ud * q.a * st, lg = q.L * Math.abs(st), sg = st >= 0 ? 1 : -1;
+      for (const o of this.liste) {
+        if (o.parti || o.T.mur || o.T.accroche || !o.bas.length) continue;
+        const t = ((o.cs - bs) * us + (o.cd - bd) * ud) * sg, perp = Math.abs(-(o.cs - bs) * ud + (o.cd - bd) * us);
+        if (t > 1.0 && t < lg + 2 && perp < 0.6 + Math.min(o.hs, o.hd) + (t > lg - 2.5 ? 1.8 : 0)) this.casser(o, us * sg * vi * 0.4, ud * sg * vi * 0.4, o.cs - us * sg, o.cd - ud * sg);
+      }
+    }
   }
   stepChus(dt) {
     const p = this.world.p, L = this.chus;
     for (let i = L.length - 1; i >= 0; i--) {
       const q = L[i];
       if (q.s < p.s - 170) { L.splice(i, 1); continue; }
-      if (q.pose) continue;
-      q.w += 1.55 * Math.sin(Math.max(q.ang, 0.05)) * dt;
-      q.ang += q.w * dt;
-      if (q.ang < q.max) continue;
-      q.ang = q.max;
-      if (!q.rebond) {
-        // il touche le sol : poussière, feuilles, et ce qui se trouvait dessous casse aussi
-        q.rebond = true;
-        const vt = q.w * q.h, loin = Math.abs(q.s - p.s) > 90;
-        q.w = q.w > 0.7 ? -q.w * 0.2 : 0;
-        if (!loin) {
-          for (let k = 1; k <= 6; k++) this.poussiere(q.s + q.ds * q.h * k / 6, q.gb + 0.3, q.d + q.dd * q.h * k / 6, 2, q.d > 19.6 ? SABLE : [0.5, 0.46, 0.4], 0, 0);
-          this.copeaux(q.s + q.ds * q.h, q.gb + 0.8, q.d + q.dd * q.h, 22, [0.07, 0.12, 0.03], q.ds * 3, q.dd * 3, 2.2);
-          this.sound.play('choc_moyen_1', { gain: clamp(1.1 - Math.abs(q.s - p.s) / 70, 0.15, 0.8), rate: 0.6 });
-          this.sound.play('debris', { gain: 0.3, rate: 0.7, dans: 0.08 });
-          if (Math.abs(q.s - p.s) < 30) this.secousse = Math.max(this.secousse, 0.05);
-        }
-        for (const o of this.liste) {
-          if (o.parti || o.T.mur || o.T.accroche || !o.bas.length) continue;
-          const t = (o.cs - q.s) * q.ds + (o.cd - q.d) * q.dd, perp = Math.abs(-(o.cs - q.s) * q.dd + (o.cd - q.d) * q.ds);
-          if (t > 1.5 && t < q.h + 2 && perp < 0.6 + Math.min(o.hs, o.hd) + (t > q.h - 2.5 ? 1.8 : 0)) this.casser(o, q.ds * vt * 0.4, q.dd * vt * 0.4, o.cs - q.ds, o.cd - q.dd);
-        }
-      } else if (q.w >= 0) { q.pose = true; q.w = 0; }
+      if (q.pose || !(dt > 0)) continue;
+      q.t += dt; q.tChocP += dt; q.tChocC += dt;
+      if (q.mode < 2) { const n = clamp(Math.ceil(dt / 0.009), 1, 4); for (let k = 0; k < n && q.mode < 2; k++) this.pasTronc(q, dt / n); }
+      if (!Number.isFinite(q.cs + q.cd + q.cy + q.th + q.w + q.az + q.vx + q.vy + q.vz + q.phi)) {
+        // garde-fou : on le couche sur place
+        if (!Number.isFinite(q.az)) q.az = 0;
+        q.th = Math.PI / 2; q.cs = q.s + Math.cos(q.az) * q.a; q.cd = q.d + Math.sin(q.az) * q.a; q.cy = this.sol(q.cs, q.cd) + 0.25;
+        q.vx = q.vy = q.vz = q.w = q.wz = q.wphi = 0; q.phi = 0; q.mode = 2; q.cible = 1;
+        this.stats.arbres = (this.stats.arbres || 0) + 1;
+      }
+      if (q.mode < 2 && q.t > 9) { q.mode = 2; q.vx = q.vy = q.vz = q.w = q.wz = 0; }
+      const c = this.cime(q, this._b);
+      q.solC = c.g;
+      // le tronc fléchit : son bout traîne quand la rotation s'emballe et fouette quand elle s'arrête ; son milieu se cambre aux chocs ; puis tout vibre et s'amortit
+      const al = q.mode < 2 ? (q.w - q.wPrev) / dt : 0, pres = c.y - c.g < 1.2;
+      q.wPrev = q.w;
+      q.vflex += ((clamp(-0.016 * al, -0.07, 0.07) - q.flex) * 95 - q.vflex * 6.5) * dt; q.flex = clamp(q.flex + q.vflex * dt, -0.09, pres ? 0.004 : 0.09);
+      q.varc += (-q.arc * 150 - q.varc * 7) * dt; q.arc = clamp(q.arc + q.varc * dt, -0.03, q.accroche ? 0.014 : 0.005);
+      // la couronne : elle s'écrase au sol (avec un rebond), frémit après chaque choc, et ses palmes traînent dans l'air pendant la chute
+      q.vcrush += ((q.cible - q.crush) * 70 - q.vcrush * 7.5) * dt; q.crush = clamp(q.crush + q.vcrush * dt, 0, 1.4);
+      q.shake *= Math.exp(-dt * 2.2);
+      const vt = q.mode < 2 ? q.vx * Math.cos(q.th) - q.vy * Math.sin(q.th) + q.w * q.b : 0;
+      q.trail += (clamp(vt / 24, -0.5, 0.75) * (1 - Math.min(1, q.crush)) - q.trail) * (1 - Math.exp(-dt * 7));
+      if (!q.sifflet && vt > 9 && Math.abs(q.s - p.s) < 80) { q.sifflet = true; this.sound.play('passage_1', { gain: clamp(0.6 - Math.abs(q.s - p.s) / 140, 0.1, 0.5), rate: 0.5 }); }
+      // couché, il roule sur lui-même jusqu'à poser son ventre à plat, en se balançant
+      if (q.mode > 0 && q.touche && Math.abs(Math.sin(q.th)) > 0.8) {
+        const psi = q.dev - q.phi - (Math.PI / 2 - q.thR - q.az);
+        q.wphi += (-14 * Math.min(1, q.devM / 0.12) * Math.sin(2 * psi) - 3.2 * q.wphi) * dt;
+      } else q.wphi *= Math.exp(-dt * 0.5);
+      q.phi += q.wphi * dt;
+      if (q.mode === 2 && q.t > 2 && Math.abs(q.vflex) + Math.abs(q.varc) + Math.abs(q.wphi) * 0.1 + Math.abs(q.vcrush) * 0.05 + q.shake * 0.1 < 0.004) q.pose = true;
+    }
+    this.stepPalmes(dt);
+  }
+  // Palmes détachées : chute freinée par l'air, balancement, glissades d'un côté puis de l'autre ; posées, elles restent un moment puis s'effacent.
+  stepPalmes(dt) {
+    const p = this.world.p, P = this.palmes;
+    for (let i = P.length - 1; i >= 0; i--) {
+      const f = P[i];
+      f.vie -= dt; f.t += dt;
+      if (f.vie <= 0 || f.s < p.s - 120 || !Number.isFinite(f.s + f.d + f.y)) { P.splice(i, 1); continue; }
+      if (!f.pose) {
+        const ph = f.t * f.om + f.ph, k = Math.min(1, f.t * 2.5);
+        f.tang = f.amp * k * Math.sin(ph); f.roul = f.amp * 0.8 * k * Math.cos(ph * 0.83 + 1);
+        const fx = Math.cos(f.cap), fz = Math.sin(f.cap), dr = Math.exp(-dt * 1.3);
+        f.vs = (f.vs + (fx * f.tang - fz * f.roul) * 7 * dt) * dr; f.vd = (f.vd + (fz * f.tang + fx * f.roul) * 7 * dt) * dr;
+        f.vy = (f.vy - G * dt) * Math.exp(-dt * 3.2);
+        f.s += f.vs * dt; f.d += f.vd * dt; f.y += f.vy * dt; f.cap += f.wcap * dt;
+        f.g = this.sol(f.s, f.d);
+        if (f.y <= f.g + 0.14 && f.vy < 0) { f.pose = true; f.y = f.g + 0.14; }
+      } else {
+        const k = Math.exp(-dt * 7);
+        f.tang *= k; f.roul *= k; f.vs *= k; f.vd *= k;
+        f.s += f.vs * dt; f.d += f.vd * dt; f.g = this.sol(f.s, f.d); f.y += (f.g + 0.05 - f.y) * (1 - k);
+      }
     }
   }
+  // <<< ARBRES
 
   // ---------- morceaux ----------
   // Une boîte de demi-côtés (hs le long de la route, hy en hauteur, hd en travers), lancée à (vs, vy, vd).
@@ -863,13 +1147,15 @@ export class Casse {
     }
   }
   // feuilles (chute lente) ou copeaux, cailloux
-  copeaux(s, y, d, n, c, vs, vd, chute = 0) {
+  // >>> ARBRES formes d'éclats : forme 0 éclat anguleux (cailloux), 0,25 écharde effilée (bois) ; les feuilles sont des folioles (0,4), un peu plus grandes
+  copeaux(s, y, d, n, c, vs, vd, chute = 0, forme = 0) {
     for (let i = 0; i < n; i++) {
       const an = this.rnd() * 6.283, v = 0.5 + this.rnd() * 3.5, k = 0.7 + this.rnd() * 0.6;
       this.grain(3, s + (this.rnd() - 0.5) * 1.2, y + (this.rnd() - 0.5) * 0.8, d + (this.rnd() - 0.5) * 1.2, vs * (0.2 + this.rnd() * 0.6) + Math.cos(an) * v, 1 + this.rnd() * 4, vd * (0.2 + this.rnd() * 0.6) + Math.sin(an) * v,
-        6 + this.rnd() * 6, chute ? 0.07 + this.rnd() * 0.09 : 0.025 + this.rnd() * 0.045, c[0] * k, c[1] * k, c[2] * k, 1, chute, 0);
+        6 + this.rnd() * 6, chute ? 0.09 + this.rnd() * 0.11 : forme ? 0.04 + this.rnd() * 0.07 : 0.025 + this.rnd() * 0.045, c[0] * k, c[1] * k, c[2] * k, 1, chute, chute ? 0.4 : forme);
     }
   }
+  // <<< ARBRES
   poussiere(s, y, d, n, c, vs, vd, taille = 1) {
     for (let i = 0; i < n; i++) {
       const k = 0.85 + this.rnd() * 0.3;
@@ -1011,15 +1297,21 @@ export class Casse {
     };
     this.gVao = quad(4, GSTR);
     this.oVao = quad(2, 8);
+    // >>> ARBRES ombres au sol des palmiers abattus
+    this.pS = new Program(gl, OMBRE_VS, OMBRE_FS, 'ombres des palmiers abattus');
+    this.sVao = quad(5, OSTR);
+    // <<< ARBRES
     // palmiers couchés : le maillage des palmiers du décor, avec un attribut de chute en plus
     const m = palmMesh(), FL = 4;
     va = gl.createVertexArray();
     gl.bindVertexArray(va);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, m.v, gl.STATIC_DRAW);
     for (const [loc, size, off] of [[0, 3, 0], [1, 3, 3], [2, 2, 6], [3, 1, 8]]) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 9 * FL, off * FL); }
-    const pib = inst(4, 3, 12);
+    // >>> ARBRES sept attributs d'instance (voir PALM_VS) ; on garde de quoi dessiner une souche seule et une palme seule
+    const pib = inst(4, 7, PSTR);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.idx, gl.STATIC_DRAW);
-    this.pVao = { va, ib: pib, n: m.idx.length };
+    this.pVao = { va, ib: pib, n: m.idx.length, nTronc: m.nTronc, palme: m.palme };
+    // <<< ARBRES
     gl.bindVertexArray(null);
   }
   // Remplit le tampon des particules pour un groupe : 0 éclats opaques, 1 bouffées et traits, 2 étincelles.
@@ -1060,21 +1352,9 @@ export class Casse {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.mVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, M.n * MSTR), gl.DYNAMIC_DRAW);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, M.n);
     }
-    if (this.chus.length) {
-      const B = this.pBuf, L = this.chus;
-      for (let i = 0; i < L.length; i++) {
-        const q = L[i], o = i * 12;
-        road.at(q.s, a);
-        const ct = Math.cos(a.th), st = Math.sin(a.th);
-        B[o] = a.x + ct * q.d - ox; B[o + 1] = q.y; B[o + 2] = a.z - st * q.d - oz; B[o + 3] = q.h;
-        B[o + 4] = q.rot; B[o + 5] = q.lx; B[o + 6] = q.lz; B[o + 7] = q.sc;
-        B[o + 8] = st * q.ds + ct * q.dd; B[o + 9] = ct * q.ds - st * q.dd; B[o + 10] = q.ang; B[o + 11] = q.gb;
-      }
-      setCommon(pPalm);
-      gl.bindVertexArray(this.pVao.va);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.pVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, L.length * 12), gl.DYNAMIC_DRAW);
-      gl.drawElementsInstanced(gl.TRIANGLES, this.pVao.n, gl.UNSIGNED_SHORT, 0, L.length);
-    }
+    // >>> ARBRES palmiers abattus : le tronc et sa couronne, la souche, les palmes détachées
+    if (this.chus.length || this.palmes.length) this.dessinerChus(setCommon, pPalm);
+    // <<< ARBRES
     if (this.Gr.n) {
       const n = this.remplir(0);
       if (n) {
@@ -1086,13 +1366,147 @@ export class Casse {
     }
     gl.bindVertexArray(null);
   }
+  // >>> ARBRES
+  // Palmiers abattus, avec le maillage et le nuanceur des palmiers du décor : trois dessins instanciés (tronc et couronne, souche, palme détachée).
+  dessinerChus(setCommon, pPalm) {
+    const gl = this.gl, w = this.world, road = w.road, a = this._a, ox = w.origin.x, oz = w.origin.z, B = this.aBuf, L = this.chus, P = this.palmes, V = this.pVao;
+    const q1 = this._q1, q2 = this._q2, q3 = this._q3;
+    setCommon(pPalm);
+    gl.bindVertexArray(V.va);
+    gl.bindBuffer(gl.ARRAY_BUFFER, V.ib);
+    if (L.length) {
+      for (let i = 0; i < L.length; i++) {
+        const q = L[i], o = i * PSTR;
+        road.at(q.s, a);
+        let ct = Math.cos(a.th), st = Math.sin(a.th);
+        B[o] = a.x + ct * q.d - ox; B[o + 1] = q.y; B[o + 2] = a.z - st * q.d - oz; B[o + 3] = q.h;
+        B[o + 4] = q.rot; B[o + 5] = q.lx; B[o + 6] = q.lz; B[o + 7] = q.sc;
+        // orientation : on redresse l'axe du morceau, il roule sur lui-même, puis il bascule dans le plan de chute
+        const us = Math.cos(q.az), ud = Math.sin(q.az), ux = st * us + ct * ud, uz = ct * us - st * ud, sh = Math.sin(q.th * 0.5), cp = Math.cos(q.phi), sp = Math.sin(q.phi);
+        q1[0] = uz * sh; q1[1] = 0; q1[2] = -ux * sh; q1[3] = Math.cos(q.th * 0.5);
+        q2[0] = 0; q2[1] = Math.sin(q.phi * 0.5); q2[2] = 0; q2[3] = Math.cos(q.phi * 0.5);
+        qmul(q1, qmul(q2, q.qa, q3), q3);
+        B[o + 8] = ux * cp - uz * sp; B[o + 9] = ux * sp + uz * cp; B[o + 10] = 1; B[o + 11] = q.solC;
+        B[o + 12] = q3[0]; B[o + 13] = q3[1]; B[o + 14] = q3[2]; B[o + 15] = q3[3];
+        const sth = Math.sin(q.th), bs = q.cs - us * q.a * sth, bd = q.cd - ud * q.a * sth;
+        road.at(bs, a); ct = Math.cos(a.th); st = Math.sin(a.th);
+        B[o + 16] = a.x + ct * bd - ox; B[o + 17] = q.cy - q.a * Math.cos(q.th); B[o + 18] = a.z - st * bd - oz; B[o + 19] = q.hc;
+        B[o + 20] = q.flex; B[o + 21] = q.crush; B[o + 22] = q.shake; B[o + 23] = q.trail;
+        B[o + 24] = q.parties; B[o + 25] = q.graine; B[o + 26] = q.noix; B[o + 27] = q.arc;
+      }
+      gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, L.length * PSTR), gl.DYNAMIC_DRAW);
+      gl.drawElementsInstanced(gl.TRIANGLES, V.n, gl.UNSIGNED_SHORT, 0, L.length);
+      for (let i = 0; i < L.length; i++) B[i * PSTR + 10] = 2;
+      gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, L.length * PSTR), gl.DYNAMIC_DRAW);
+      gl.drawElementsInstanced(gl.TRIANGLES, V.nTronc, gl.UNSIGNED_SHORT, 0, L.length);
+    }
+    if (P.length) {
+      const m = V.palme, cx = Math.cos(m.az), cz = Math.sin(m.az);
+      for (let i = 0; i < P.length; i++) {
+        const f = P[i], o = i * PSTR;
+        road.at(f.s, a);
+        const ct = Math.cos(a.th), st = Math.sin(a.th), dl = (m.az - Math.PI / 2 + a.th + f.cap) * 0.5, st2 = Math.sin(f.tang * 0.5), sr = Math.sin(f.roul * 0.5);
+        B[o] = m.centre[0]; B[o + 1] = m.centre[1]; B[o + 2] = m.centre[2]; B[o + 3] = 1;
+        B[o + 4] = 0; B[o + 5] = 0; B[o + 6] = 0; B[o + 7] = f.sc;
+        B[o + 8] = 0; B[o + 9] = 0; B[o + 10] = 3; B[o + 11] = f.g;
+        // lacet (son cap), puis tangage autour de son travers et roulis autour de sa nervure
+        q1[0] = 0; q1[1] = Math.sin(dl); q1[2] = 0; q1[3] = Math.cos(dl);
+        q2[0] = -cz * st2; q2[1] = 0; q2[2] = cx * st2; q2[3] = Math.cos(f.tang * 0.5);
+        qmul(q1, q2, q2);
+        q3[0] = cx * sr; q3[1] = 0; q3[2] = cz * sr; q3[3] = Math.cos(f.roul * 0.5);
+        qmul(q2, q3, q3);
+        B[o + 12] = q3[0]; B[o + 13] = q3[1]; B[o + 14] = q3[2]; B[o + 15] = q3[3];
+        B[o + 16] = a.x + ct * f.d - ox; B[o + 17] = f.y; B[o + 18] = a.z - st * f.d - oz; B[o + 19] = 0;
+        B[o + 20] = Math.min(1, f.vie / 1.5); B[o + 21] = 0; B[o + 22] = f.pose ? 0 : 0.5; B[o + 23] = 0;
+        B[o + 24] = 0; B[o + 25] = f.graine; B[o + 26] = 0; B[o + 27] = 0;
+      }
+      gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, P.length * PSTR), gl.DYNAMIC_DRAW);
+      gl.drawElementsInstanced(gl.TRIANGLES, m.n, gl.UNSIGNED_SHORT, m.debut * 2, P.length);
+    }
+  }
+  // <<< ARBRES
+  // >>> ARBRES
+  // Ombres au sol des palmiers abattus (le soleil est bas, elles sont longues) : la souche, le tronc qui tombe puis repose, la couronne.
+  // Des rubans posés sur le sol et coupés aux bordures ; chaque point porte son ombre à (hauteur / tangente du soleil) de lui.
+  ombres() {
+    const w = this.world, p = w.p, road = w.road, a = this._a, sun = w.sun, B = this.sBuf, ox = w.origin.x, oz = w.origin.z;
+    const hz = Math.hypot(sun[0], sun[2]), tanEl = sun[1] / hz, k = 1 / tanEl, T = this._t || (this._t = []);
+    if (!(tanEl > 0.02)) return 0;
+    let n = 0;
+    const pen = (h) => h * k * 0.0093 + 0.03;                       // pénombre, comme pour les palmiers debout
+    // ruban de (s0, d0) à (s1, d1) : demi-largeurs l0 et l1, forces f0 et f1 ; forme 1 : la tache ronde entière, découpée en tronçons
+    const ruban = (s0, d0, s1, d1, l0, l1, f0, f1, forme, graine) => {
+      T.length = 0; T.push(0, 1);
+      const K = Math.min(5, 1 + Math.floor(Math.hypot(s1 - s0, d1 - d0) / 9));
+      for (let i = 1; i < K; i++) T.push(i / K);
+      for (const dc of [7.6, 7.75, -7.6, -7.75, 19.2, 19.3]) { const t = (dc - d0) / (d1 - d0); if (t > 0.002 && t < 0.998) T.push(t); }
+      T.sort((x, y) => x - y);
+      for (let i = 0; i + 1 < T.length && n < MAXOMBRES; i++) {
+        const ta = T[i], tb = T[i + 1];
+        if (tb - ta < 1e-4) continue;
+        const o = n++ * OSTR, sa = s0 + (s1 - s0) * ta, da = d0 + (d1 - d0) * ta, sb = s0 + (s1 - s0) * tb, db = d0 + (d1 - d0) * tb;
+        road.at(sa, a);
+        B[o] = a.x + Math.cos(a.th) * da - ox; B[o + 1] = this.sol(sa, da) + 0.015; B[o + 2] = a.z - Math.sin(a.th) * da - oz; B[o + 3] = l0 + (l1 - l0) * ta;
+        B[o + 12] = sa; B[o + 13] = da; B[o + 14] = a.th; B[o + 15] = 0;
+        road.at(sb, a);
+        B[o + 4] = a.x + Math.cos(a.th) * db - ox; B[o + 5] = this.sol(sb, db) + 0.015; B[o + 6] = a.z - Math.sin(a.th) * db - oz; B[o + 7] = l0 + (l1 - l0) * tb;
+        B[o + 8] = f0 + (f1 - f0) * ta; B[o + 9] = f0 + (f1 - f0) * tb; B[o + 10] = forme; B[o + 11] = graine;
+        B[o + 16] = ta * 2 - 1; B[o + 17] = tb * 2 - 1; B[o + 18] = 0; B[o + 19] = 0;
+      }
+    };
+    for (const q of this.chus) {
+      if (Math.abs(q.s - p.s) > 150 || q.d < 0) continue;
+      const c = Math.cos(q.thR), s_ = Math.sin(q.thR), shx = sun[0] / hz, shz = sun[2] / hz;
+      const ld = shx * c - shz * s_, ls = shx * s_ + shz * c;        // direction du soleil dans le repère de la route : vers la mer, vers l'avant
+      // souche
+      const hs = q.hc + ECLAT * 0.4;
+      ruban(q.s, q.d, q.s - ls * hs * k, q.d - ld * hs * k, 0.24, 0.24 + pen(hs) * 0.5, 0.9, 0.75, 0, 0);
+      // tronc : du bout cassé au sommet
+      const us = Math.cos(q.az), ud = Math.sin(q.az), st = Math.sin(q.th), ct = Math.cos(q.th);
+      const bs = q.cs - us * q.a * st, bd = q.cd - ud * q.a * st, ts = q.cs + us * q.b * st, td = q.cd + ud * q.b * st;
+      let h0 = Math.max(0, q.cy - q.a * ct - this.sol(bs, bd)), h1 = Math.max(0, q.cy + q.b * ct - this.sol(ts, td));
+      h0 = Math.max(0, q.cy - q.a * ct - this.sol(bs - ls * h0 * k, bd - ld * h0 * k)); h1 = Math.max(0, q.cy + q.b * ct - this.sol(ts - ls * h1 * k, td - ld * h1 * k));
+      // demi-largeur de l'ombre d'un cylindre : son bord est porté par la direction perpendiculaire à l'axe et au soleil
+      const ce = 1 / Math.hypot(1, tanEl), Ss = ls * ce, Sy = tanEl * ce, Sd = ld * ce, As = us * st, Ay = ct, Ad = ud * st;
+      let nx = Ay * Sd - Ad * Sy, ny = Ad * Ss - As * Sd, nz = As * Sy - Ay * Ss;
+      const nl = Math.hypot(nx, ny, nz);
+      let larg = 0.15;
+      if (nl > 1e-3) {
+        nx /= nl; ny /= nl; nz /= nl;
+        const gs = nx - Ss * ny / Sy, gd = nz - Sd * ny / Sy, as = As - Ss * Ay / Sy, ad = Ad - Sd * Ay / Sy, al = Math.hypot(as, ad);
+        if (al > 1e-3) larg = clamp(0.15 * Math.abs(gs * ad - gd * as) / al, 0.13, 1.3);
+      }
+      const p0 = pen(h0), p1 = pen(h1);
+      ruban(bs - ls * h0 * k, bd - ld * h0 * k, ts - ls * h1 * k, td - ld * h1 * k, larg * 1.25 + p0 * 0.5, larg + p1 * 0.5, 0.92 * Math.min(1, 0.30 / p0), 0.92 * Math.min(1, 0.30 / p1), 0, 0);
+      // couronne : une tache allongée dans le sens du soleil, d'autant plus longue que la couronne est dressée
+      const hC = q.cy + (q.b + 0.4 * q.sc) * ct - this.sol(ts, td), rv = q.sc * (2.3 * ct * ct + 1.25 * st * st) * (1 - 0.2 * Math.min(1, q.crush));
+      const lo = Math.max(0, hC - rv), hi = Math.max(0.3, hC + rv), hm = (lo + hi) * 0.5, lr = (hi - lo) * 0.5 * k + 2.4 * q.sc, pc = pen(hm);
+      const cs = ts + us * 0.4 * q.sc * st - ls * hm * k, cd = td + ud * 0.4 * q.sc * st - ld * hm * k, f = 0.84 * Math.min(1, 0.30 / pc) * (1 - q.parties);
+      ruban(cs + ls * lr, cd + ld * lr, cs - ls * lr, cd - ld * lr, 2.9 * q.sc, 2.9 * q.sc, f, f, 1, q.graine);
+    }
+    return n;
+  }
+  // <<< ARBRES
   // Passe des effets, avant ceux du crash : ornières, bouffées et traits, étincelles. Rend l'état GL comme il l'a trouvé.
   dessinerFx(setCommon) {
     const gl = this.gl, P = this.Gr;
-    if (!this.nOr && !P.n) return;
+    /* >>> ARBRES */ const nOmb = this.chus.length ? this.ombres() : 0; /* <<< ARBRES */
+    if (!this.nOr && !P.n && /* ARBRES */ !nOmb) return;
     const ox = this.world.origin.x, oz = this.world.origin.z;
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false);
     gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    // >>> ARBRES ombres des palmiers abattus : elles assombrissent le sol déjà dessiné
+    if (nOmb) {
+      gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -2);
+      setCommon(this.pS);
+      gl.bindVertexArray(this.sVao.va);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.sVao.ib); gl.bufferData(gl.ARRAY_BUFFER, this.sBuf.subarray(0, nOmb * OSTR), gl.DYNAMIC_DRAW);
+      gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, nOmb);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    }
+    // <<< ARBRES
     if (this.nOr) {
       const R = this.Or, B = this.oBuf;
       for (let i = 0; i < this.nOr; i++) { const k = i * 8; B[k] = R[k] - ox; B[k + 1] = R[k + 1]; B[k + 2] = R[k + 2] - oz; B[k + 3] = R[k + 3]; B[k + 4] = R[k + 4] - ox; B[k + 5] = R[k + 5]; B[k + 6] = R[k + 6] - oz; B[k + 7] = R[k + 7]; }

@@ -428,7 +428,9 @@ export function contacts(A, B, out, max = 6) {
 }
 // Mesure, pour les essais : de combien la peau d'une voiture se trouve à l'intérieur de l'autre, au pire (en mètres).
 // On lance des rayons depuis l'axe de chaque voiture (et depuis ses deux bouts), on cherche sa surface, on lit la distance à l'autre.
-export function overlap(A, B) {
+// >>> CARAMBOLAGE pas : 1 pour la mesure d'essai (tous les rayons) ; 2 pour le garde-fou du jeu, quatre fois moins de rayons (crash.desserre)
+export function overlap(A, B, pas = 1) {
+// <<< CARAMBOLAGE
   const dx = A.d - B.d, dy = A.y - B.y, dz = A.s - B.s;
   if (dx * dx + dy * dy + dz * dz > 34) return 0;
   let worst = 0;
@@ -447,8 +449,10 @@ export function overlap(A, B) {
       for (let i = 0; i < 14; i++) { const m = (a + b) * 0.5; if (carSdf(X, ox + ux * m, oy + uy * m, oz + uz * m) < 0) a = m; else b = m; }
       dans(ox + ux * a, oy + uy * a, oz + uz * a);
     };
-    for (let iz = 0; iz <= 40; iz++) { const z = -2.35 + iz * (4.7 / 40); for (let k = 0; k < 20; k++) { const an = k / 20 * 6.2832; surf(0, 0.6, z, Math.cos(an), Math.sin(an), 0); } }
-    for (const sg of [1, -1]) for (let ix = -4; ix <= 4; ix++) for (let iy = 0; iy <= 4; iy++) surf(ix * 0.2, 0.3 + iy * 0.18, sg * 1.2, 0, 0, sg);
+    // >>> CARAMBOLAGE (pas)
+    for (let iz = 0; iz <= 40; iz += pas) { const z = -2.35 + iz * (4.7 / 40); for (let k = 0; k < 20; k += pas) { const an = k / 20 * 6.2832; surf(0, 0.6, z, Math.cos(an), Math.sin(an), 0); } }
+    for (const sg of [1, -1]) for (let ix = -4; ix <= 4; ix += pas) for (let iy = 0; iy <= 4; iy += pas) surf(ix * 0.2, 0.3 + iy * 0.18, sg * 1.2, 0, 0, sg);
+    // <<< CARAMBOLAGE
   }
   return worst;
 }
