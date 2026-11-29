@@ -74,8 +74,17 @@ export function makeTarget(gl, w, h, fmt, depth = false) {
   const fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  let rb = null;
-  if (depth) {
+  let rb = null, depthTex = null;
+  if (depth === 'tex') {
+    // PROFONDEUR : la profondeur dans une texture, pour le flou de mise au point
+    depthTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, depthTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex, 0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  } else if (depth) {
     rb = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
@@ -83,7 +92,7 @@ export function makeTarget(gl, w, h, fmt, depth = false) {
   }
   const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  return { tex, fb, rb, w, h, ok };
+  return { tex, fb, rb, depthTex, w, h, ok };
 }
 
 export function freeTarget(gl, t) {
@@ -91,6 +100,7 @@ export function freeTarget(gl, t) {
   gl.deleteTexture(t.tex);
   gl.deleteFramebuffer(t.fb);
   if (t.rb) gl.deleteRenderbuffer(t.rb);
+  if (t.depthTex) gl.deleteTexture(t.depthTex);
 }
 
 // --- matrices 4×4 en colonnes ---

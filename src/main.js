@@ -233,13 +233,14 @@ const fixedScale = num('scale', 0);
 const isTouch = matchMedia('(pointer: coarse)').matches;
 let scaleIdx = isTouch ? 2 : 1;
 const T = { scene: null, ldr: null, down: [], up: [] };
+let tirSuite = 0;      // DÉTAIL : compteur des tirages par voiture
 const NB = 5;
 function allocTargets() {
   freeTarget(gl, T.scene); freeTarget(gl, T.ldr);
   T.down.forEach(t => freeTarget(gl, t)); T.up.forEach(t => freeTarget(gl, t));
   const sc = fixedScale > 0 ? fixedScale : SCALES[scaleIdx];
   const w = Math.max(64, Math.round(canvas.width * sc / 2) * 2), h = Math.max(64, Math.round(canvas.height * sc / 2) * 2);
-  T.scene = makeTarget(gl, w, h, hdrFmt(), true);
+  T.scene = makeTarget(gl, w, h, hdrFmt(), 'tex');      // PROFONDEUR : la profondeur est lue par le flou de mise au point
   T.ldr = makeTarget(gl, w, h, ldrFmt);
   T.down = []; T.up = [];
   let bw = w, bh = h;
@@ -592,12 +593,13 @@ function gatherCars() {
   // <<< CRASH
   /* >>> CASSE hauteur, tangage et roulis sur le terrain */ casse.decorer(drawList[0]); /* <<< CASSE */
   const autres = [];
-  for (const c of world.traffic) if (c.s > p.s - 75 && c.s < p.s + 1480) autres.push({ s: c.s, d: c.d, dir: c.dir, wheel: c.wheel, v: c.cur, paint: c.paint, shape: c.shape });
-  for (const c of world.parkedNear(parked)) autres.push({ s: c.s, d: c.d, dir: -1, wheel: 0, v: 0, paint: c.paint, shape: c.shape });
+  // DÉTAIL : un tirage par voiture (tir), pour que deux berlines de la même couleur n'aient ni la même plaque ni la même sellerie
+  for (const c of world.traffic) if (c.s > p.s - 75 && c.s < p.s + 1480) autres.push({ s: c.s, d: c.d, dir: c.dir, wheel: c.wheel, v: c.cur, paint: c.paint, shape: c.shape, tir: c._tir || (c._tir = (++tirSuite * 0.6180339) % 1 + 0.001) });
+  for (const c of world.parkedNear(parked)) autres.push({ s: c.s, d: c.d, dir: -1, wheel: 0, v: 0, paint: c.paint, shape: c.shape });      // garées : pas de tirage, pour qu'elles ne changent pas de plaque en devenant des épaves
   // >>> CARREFOUR voitures qui traversent
   for (const c of world.cross) {
-    if (c.body) autres.push({ s: c.body.s, d: c.body.d, dir: 1, wheel: c.body.wheel, v: 0, paint: c.paint, shape: c.shape, body: c.body });
-    else if (c.s > p.s - 75 && c.s < p.s + 1480) autres.push({ s: c.s, d: c.d, dir: 1, yaw: c.yaw, wheel: c.wheel, v: c.cur, paint: c.paint, shape: c.shape });
+    if (c.body) autres.push({ s: c.body.s, d: c.body.d, dir: 1, wheel: c.body.wheel, v: 0, paint: c.paint, shape: c.shape, body: c.body, tir: c._tir || (c._tir = (++tirSuite * 0.6180339) % 1 + 0.001) });
+    else if (c.s > p.s - 75 && c.s < p.s + 1480) autres.push({ s: c.s, d: c.d, dir: 1, yaw: c.yaw, wheel: c.wheel, v: c.cur, paint: c.paint, shape: c.shape, tir: c._tir || (c._tir = (++tirSuite * 0.6180339) % 1 + 0.001) });
   }
   // <<< CARREFOUR
   // >>> CRASH épaves : leur orientation, et les voitures garées qui ont été déplacées
@@ -617,7 +619,7 @@ function gatherCars() {
       arr[k + 12] = s2; arr[k + 13] = c.d; arr[k + 14] = 0; arr[k + 15] = 0;
     };
     if (i < NSDF) {
-      drawList.push({ s: c.s, d: c.d, heading: b.th + (c.dir < 0 ? Math.PI : 0) + (c.yaw || 0), yawRel: c.yaw || 0, roll: 0, pitch: 0, wheel: c.wheel, brake: 0, steer: 0, v: c.v, hero: 0, paint: CAR_PAINTS[c.paint], paint2: CAR_PAINTS[c.paint], stripes: 0, th: b.th, shape: SHAPES[c.shape] });
+      drawList.push({ s: c.s, d: c.d, heading: b.th + (c.dir < 0 ? Math.PI : 0) + (c.yaw || 0), yawRel: c.yaw || 0, roll: 0, pitch: 0, wheel: c.wheel, brake: 0, steer: 0, v: c.v, hero: 0, paint: CAR_PAINTS[c.paint], paint2: CAR_PAINTS[c.paint], stripes: 0, th: b.th, shape: [SHAPES[c.shape][0], SHAPES[c.shape][1], c.tir || 0] });
       // >>> CRASH
       crash.decorate(drawList[drawList.length - 1], c, b);
       // <<< CRASH
@@ -752,6 +754,13 @@ function render() {
   // >>> CRASH fondu de remise sur la route, flou réduit pendant le ralenti
   pr.set('uExposure', P_EXPOSURE * crash.expo).set('uBlur', num('blur', 1) * Math.min(0.125, 0.105 * Math.pow(p.v / 52, 1.1)) * crash.blurK);
   // <<< CRASH
+  // >>> PROFONDEUR de champ pendant les plans de crash : la mise au point suit le sujet de la caméra. Ouverture d'un objectif de cinéma
+  // (capteur de 24 mm, f/1,8) : les plans serrés en longue focale ont peu de profondeur, les plans larges restent nets.
+  { const cc = crash.cam, on = cc.on && Q.get('dof') !== '0';
+    const zf = on ? Math.max(1.5, Math.hypot(cc.ps - cc.fs, cc.pd - cc.fd, cc.py - cc.fy)) : 10;
+    pr.set('uDepth', 2).set('uDof', zf, on ? num('dof', 1) * 0.024 / (4 * 1.8 * cam.tanY * cam.tanY) : 0, 0.017);
+    tex(2, S.depthTex); }
+  // <<< PROFONDEUR
   tex(0, S.tex); tex(1, low.tex);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   const fp = fsPass(P.final, null, canvas.width, canvas.height);

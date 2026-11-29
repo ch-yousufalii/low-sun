@@ -1,5 +1,5 @@
 {
- "version": 29931616,
+ "version": 29931902,
  "boucles": [
   "moteur_ralenti",
   "moteur_bas",
@@ -9,7 +9,8 @@
   "crissement",
   "raclement",
   "ambiance",
-  "vapeur"
+  "vapeur",
+  "feu"
  ],
  "coups": [
   "choc_fort_1",
@@ -31,6 +32,8 @@
   "ralenti_sortie",
   "klaxon_1",
   "klaxon_2",
+  "explosion_1",
+  "explosion_2",
   "petarade",
   "carillon"
  ],

@@ -9,8 +9,17 @@ import { CrashCam } from './crash_cam.js';
 const SERIEUX = 4.0;                             // vitesse de rapprochement (m/s) à partir de laquelle c'est un vrai choc
 const RALENTI = 6.5;                             // à partir de là : ralenti et coupe de caméra
 const KF = 1.0e6, KR = 0.8e6, KSIDE = 1.6e6;     // raideur des zones de froissement (N/m)
-const MAXP = 3200, PSTR = 12, MAXSK = 1700, MAXD = 190, DSTR = 16;
-const PF = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'life', 'max', 'size', 'r', 'g', 'b', 'a', 'rot', 'vrot', 'aux', 'kind', 'hits', 'gy'];
+// >>> EFFETS davantage de sortes de particules (voir sh_fx.js) : un quatrième attribut par instance, trois champs de plus, davantage de débris
+const MAXP = 3200, PSTR = 16, MAXSK = 1700, MAXD = 250, DSTR = 16;
+const PF = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'life', 'max', 'size', 'r', 'g', 'b', 'a', 'rot', 'vrot', 'aux', 'kind', 'hits', 'gy', 'typ', 'heat', 'seed'];
+// groupe de dessin de chaque sorte de particule : 0 opaques (verre, écailles, gouttes), 1 lueurs, 2 ondes au sol, 3 fumées et flammes, 4 étincelles et éclairs
+const GRP = [4, 0, 0, 3, 3, 0, 4, 2, 1];
+const FUM_MAX = [60, 85, 110, 150];              // bouffées permises selon la priorité : pneus et poussière, vapeur, fumée noire, boule de feu
+const FLAMMES_MAX = 120;                         // flammes à la fois
+const COUV_MAX = 3.4;                            // recouvrement de la fumée toléré, en écrans pleins : au-delà les bouffées s'éclaircissent
+const P_BOUM = 0.30, P_FEU = 0.52;              // sort d'un accident, tiré à son début : en dessous de P_BOUM il peut finir en explosion, en dessous de P_FEU en simple incendie
+const ORANGE = [1.0, 0.30, 0.03], ROUGE = [0.80, 0.035, 0.02], CHROME = [0.55, 0.56, 0.58], NOIR = [0.035, 0.035, 0.04], APPRET = [0.40, 0.40, 0.38];
+// <<< EFFETS
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const laneD = (lane) => (lane === 0 ? 1.95 : lane === 1 ? 5.45 : -1.95);
 
@@ -75,12 +84,24 @@ export class Crash {
     for (const k of ['x', 'z']) P[k] = new Float64Array(MAXP);
     for (const k of ['y', 'vx', 'vy', 'vz', 'life', 'max', 'size', 'r', 'g', 'b', 'a', 'rot', 'vrot', 'aux']) P[k] = new Float32Array(MAXP);
     P.kind = new Uint8Array(MAXP); P.hits = new Uint8Array(MAXP); P.gy = new Float32Array(MAXP);
+    // >>> EFFETS sorte fine, chaleur et graine de chaque particule ; éclairs et lueurs des feux ; ce qu'un accident peut encore donner en feux
+    P.typ = new Uint8Array(MAXP); P.heat = new Float32Array(MAXP); P.seed = new Float32Array(MAXP);
+    this.fS = 20261128; this.nFl = 0; this.feuLvl = 0; this.wX = 0; this.wZ = 0;
+    this.lum = [];                                // éclairs en cours : { x, y, z, r, cr, cg, cb, t, dur }
+    this.lumFeu = []; this.nLumFeu = 0;           // lueurs des feux, refaites à chaque image
+    this.boum = Q.get('boum');                    // essai seulement : boum=1, toute épave très abîmée brûle puis explose ; boum=feu, elle brûle sans exploser ; boum=0, jamais de feu
+    this.feuLeft = 2; this.boumLeft = 0;
+    Object.assign(this.stats, { incendies: 0, explosions: 0, accidents: 0, gros: 0, accFeu: 0, accBoum: 0 });
+    // <<< EFFETS
     this.gNow = 0;                                // hauteur du sol là où naissent les particules
     // pièces détachées : de vraies boîtes qui tournent, rebondissent et se couchent
     // Repère de la route : s, d, hauteur ; vitesse (d, y, s) ; orientation comme celle des voitures.
     const D = this.D = { n: 0, s: new Float64Array(MAXD), d: new Float64Array(MAXD), y: new Float32Array(MAXD), v: new Float32Array(MAXD * 3), q: new Float32Array(MAXD * 4), w: new Float32Array(MAXD * 3),
       h: new Float32Array(MAXD * 3), col: new Float32Array(MAXD * 4), life: new Float32Array(MAXD), rest: new Uint8Array(MAXD),
       kind: new Uint8Array(MAXD), idx: new Uint8Array(MAXD), own: new Int32Array(MAXD), hero: new Uint8Array(MAXD), ctr: new Float32Array(MAXD * 3), tHit: new Float32Array(MAXD), g: new Float32Array(MAXD) };
+    // >>> EFFETS sorte fine d'un éclat (1 morceau de pare-chocs, 2 enjoliveur, 3 optique de feu) ; secondes pendant lesquelles la pièce brûle encore
+    D.sub = new Uint8Array(MAXD); D.feu = new Float32Array(MAXD); this._dp = -1;
+    // <<< EFFETS
     this.piecesJoueurAilleurs = false;            // vrai : un autre rendu dessine les pièces de la voiture du joueur (voir pieces())
     this.sk = new Float64Array(MAXSK * 8); this.nSk = 0; this.skHead = 0;
     this.fxBuf = new Float32Array(MAXP * PSTR);
@@ -94,12 +115,18 @@ export class Crash {
   }
 
   rnd() { this.seed = (Math.imul(this.seed, 1664525) + 1013904223) | 0; return (this.seed >>> 0) / 4294967296; }
+  // >>> EFFETS hasard des effets : une suite à part, pour que retoucher un effet ne change pas le déroulement des accidents
+  fr() { this.fS = (Math.imul(this.fS, 1103515245) + 12345) | 0; return (this.fS >>> 0) / 4294967296; }
+  // <<< EFFETS
   get camK() { return this.cam.on ? 1 : 0; }
 
   mkBody(kind, shape = 0) {
     const b = { id: this.nextId++, kind, s: 0, d: 0, y: HC, vs: 0, vd: 0, vy: 0, yaw: 0, roll: 0, pitch: 0,
       sleep: false, still: 0, dig: 0, air: false, wasAir: false, vyMin: 0, age: 0, dm: mkDamage(), crF: 0, crR: 0, smoke: 0, eSm: 0, eSp: 0, eSt: 0, tWall: 0, tLand: 0, flip: 0,
       ref: null, parkK: null, paint: 0, shape, wheel: 0, wPrev: new Float64Array(8).fill(NaN), lkX: NaN, lkZ: NaN, lkT: 0, free: false };
+    // >>> EFFETS feu : délai avant les flammes, force (0 à 1), durée restante, foyer (1 moteur, -1 réservoir, 0 partout), mèche avant l'explosion, suie
+    Object.assign(b, { feuT: 0, feu: 0, feuDur: 0, feuZ: 1, meche: 0, explose: false, boumFin: false, suie: 0, colT: 0, eFl: 0, eBr: 0, eFn: 0, vuBoum: false, nGic: 0, enj: 0 });
+    // <<< EFFETS
     // >>> CARAMBOLAGE les gros breaks (carrosserie 2, la plus haute) pèsent bien plus lourd : lancés, ils poussent le tas au lieu de s'y arrêter
     if (kind !== 'joueur' && shape % 4 === 2) return mkRigid(b, 2350);
     // <<< CARAMBOLAGE
@@ -127,6 +154,9 @@ export class Crash {
     this.bodies.length = 0; this.parkedGone.clear(); this.parkS = -1e9;
     this.P.n = 0; this.D.n = 0; this.nSk = 0; this.skHead = 0;
     this.pb.dm = mkDamage(); this.pb.crF = this.pb.crR = 0; this.pb.smoke = 0; this.pb.wOff.fill(0);
+    // >>> EFFETS
+    this.eteint(this.pb); this.lum.length = 0; this.nLumFeu = 0;
+    // <<< EFFETS
     if (this.playerDyn) this.replace();
     this.cam.stop();
     this.slowHold = 0; this.fadePhase = 0; this.fade = 0;
@@ -190,6 +220,10 @@ export class Crash {
     if (this.dense) this.denseTraffic();
     // >>> CARAMBOLAGE début d'un accident : les conducteurs qui arrivent sont pris par surprise
     if (this.playerDyn && !this.accVu) this.surprise();
+    // >>> EFFETS un nouvel accident : ce qu'il a le droit de donner en incendies et en explosion (tiré dès son premier choc, voir allume())
+    if (this.playerDyn && !this.accOuvert) this.debutAccident();
+    if (!this.playerDyn) this.accOuvert = false;
+    // <<< EFFETS
     this.accVu = this.playerDyn;
     // <<< CARAMBOLAGE
     if (!this.playerDyn) {
@@ -571,10 +605,9 @@ export class Crash {
     // un poteau marque profond et étroit
     if (!leger && sev > 5) this.dent(X, clamp(ly, -0.95, 0.95), 0.6, clamp(lx, -2.3, 2.3), clamp(sev * 0.012, 0.05, 0.30), 0.09, 0.30);
     if (Math.abs(X.s - pb.s) < 70) {
-      const a = gerbe(Math.floor(clamp(sev * 0.8, 3, 30)), 2.5 + sev * 0.25), v = this._v;
-      if (sev > 6) this.glassBurst(a.x, py + 0.35, a.z, v.vx, v.vz, Math.floor(clamp(sev * 3, 16, 90)), 3 + sev * 0.2);
-      for (let i = 0; i < clamp(sev * 0.4, 2, 9); i++) { const an = this.rnd() * 6.283, sp = 1 + this.rnd() * (2 + sev * 0.2), col = this.rnd() < 0.5 ? [0.035, 0.035, 0.04] : this.paintOf(X);
-        this.piece(0, ps, pd, py + this.rnd() * 0.3, X.vs * 0.5 + Math.cos(an) * sp, 1.2 + this.rnd() * 3, X.vd * 0.5 + Math.sin(an) * sp, 0.04 + this.rnd() * 0.12, 0.01 + this.rnd() * 0.02, 0.04 + this.rnd() * 0.1, col[0], col[1], col[2], 0.5, 14 + this.rnd() * 8); }
+      // >>> EFFETS tout ce que projette le choc (voir choc())
+      this.choc(X, null, ps, pd, py, ns, nd, sev, 0, 0);
+      // <<< EFFETS
       this.shakeReq = Math.max(this.shakeReq, clamp(sev * 0.012, 0.03, 0.30));
       this.noise('choc', clamp(sev / 28, 0.2, 1));
     }
@@ -630,9 +663,11 @@ export class Crash {
           b.eSm += dt * Math.min(11, sl * 0.9);
           if (b.eSm > 1) {
             b.eSm -= 1;
-            const v = this.velWorld(a.th, b.vs, b.vd, this._v), g = 0.60 + this.rnd() * 0.22;
-            this.emit(3, a.x, this.gNow + 0.12, a.z, v.vx * 0.22 + (this.rnd() - 0.5), 0.4 + this.rnd() * 0.8, v.vz * 0.22 + (this.rnd() - 0.5),
-              0.9 + this.rnd() * 1.0, 0.30 + this.rnd() * 0.25, g, g, g * 1.02, 0.26, this.rnd() * 6, this.rnd() - 0.5, 1.5);
+            // >>> EFFETS gomme brûlée, blanche et bleutée, sur la chaussée ; poussière beige hors de la route
+            const v = this.velWorld(a.th, b.vs, b.vd, this._v), g = 0.66 + this.fr() * 0.2, terre = Math.abs(b.wD[i]) > 7.5;
+            this.fum(terre ? 2 : 0, 0, a.x, this.gNow + 0.14, a.z, v.vx * 0.22 + (this.fr() - 0.5), 0.3 + this.fr() * 0.7, v.vz * 0.22 + (this.fr() - 0.5),
+              0.9 + this.fr() * 0.9, 0.24 + this.fr() * 0.2, terre ? g * 0.86 : g * 0.97, terre ? g * 0.76 : g * 0.98, terre ? g * 0.62 : g * 1.03, terre ? 0.30 : 0.24, terre ? 2.0 : 1.4);
+            // <<< EFFETS
           }
         }
       } else { b.wPrev[i * 2] = NaN; }
@@ -937,23 +972,10 @@ export class Crash {
     const v = this.velWorld(a.th, (A.vs + B.vs) * 0.5, (A.vd + B.vd) * 0.5, this._v);
     const cx = a.x, cz = a.z, cy = c.py;
     this.gNow = this.gAt(c.pz, c.px);
-    const vt = Math.hypot(rvs - (-sev0) * nz, rvd - (-sev0) * nx);
-    const ns = Math.floor(clamp(sev * 0.45 + (vt > 5 ? vt * 1.2 : 0), 2, 46));
-    for (let i = 0; i < ns; i++) this.spark(cx, cy + (this.rnd() - 0.5) * 0.3, cz, v.vx, v.vz, 2.5 + sev * 0.3);
-    if (sev > 6) this.glassBurst(cx, cy + 0.35, cz, v.vx, v.vz, Math.floor(clamp(sev * 3.2, 18, 120)), 3 + sev * 0.2);
-    const nd = Math.floor(clamp(sev * 0.5, 2, 12)), vms = (A.vs + B.vs) * 0.5, vmd = (A.vd + B.vd) * 0.5;
-    for (let i = 0; i < nd; i++) {
-      const an = this.rnd() * 6.283, sp = 1 + this.rnd() * (2.5 + sev * 0.22), r = this.rnd();
-      const X = this.rnd() < 0.5 ? A : B, col = r < 0.45 ? [0.035, 0.035, 0.04] : this.paintOf(X);
-      const thin = r >= 0.45;
-      this.piece(0, c.pz + (this.rnd() - 0.5) * 0.8, c.px + (this.rnd() - 0.5) * 0.8, cy + this.rnd() * 0.3, vms + Math.cos(an) * sp, 1.2 + this.rnd() * (2 + sev * 0.12), vmd + Math.sin(an) * sp,
-        thin ? 0.06 + this.rnd() * 0.16 : 0.03 + this.rnd() * 0.05, thin ? 0.008 + this.rnd() * 0.01 : 0.02 + this.rnd() * 0.03, thin ? 0.05 + this.rnd() * 0.12 : 0.03 + this.rnd() * 0.06, col[0], col[1], col[2], thin ? 0.5 : 0, 16 + this.rnd() * 10);
-    }
-    for (let i = 0; i < 3 + Math.min(8, sev * 0.3); i++) {
-      const g = 0.62 + this.rnd() * 0.2;
-      this.emit(3, cx + (this.rnd() - 0.5) * 1.5, 0.4 + this.rnd() * 0.6, cz + (this.rnd() - 0.5) * 1.5, v.vx * 0.3 + (this.rnd() - 0.5) * 3, 0.6 + this.rnd() * 1.6, v.vz * 0.3 + (this.rnd() - 0.5) * 3,
-        1.2 + this.rnd() * 1.4, 0.5 + this.rnd() * 0.5, g, g, g, 0.24, this.rnd() * 6, this.rnd() - 0.5, 2.2);
-    }
+    // >>> EFFETS tout ce que projette le choc (voir choc()) : éclair, gerbe, verre, peinture, poussière, débris reconnaissables, liquides
+    this.choc(A, B, c.pz, c.px, cy, nz, nx, sev, rvs + sev0 * nz, rvd + sev0 * nx);
+    if (sev >= 15 && this.playerDyn && !this.accGros) { this.accGros = true; this.stats.gros++; }
+    // <<< EFFETS
     this.shakeReq = Math.max(this.shakeReq, clamp(sev * 0.012, 0.03, 0.30));
     this.noise('choc', clamp(sev / 28, 0.2, 1));
     if (sev >= SERIEUX) this.stats.serieux++;
@@ -1078,6 +1100,9 @@ export class Crash {
       if (lat) { const sd = lx >= 0 ? 1 : 0; if (sev > 8.5 && Math.abs(lz) < 1.2 && this.rnd() < 0.5) this.detach(X, 4, sd); if (sev > 2.5 && this.rnd() < 0.7) this.detach(X, 6, sd); }
       else if (sev > 14 && this.rnd() < 0.35) this.detach(X, 6, this.rnd() < 0.5 ? 0 : 1); }
     if (sev > 6.5 && lz < -1.7 && dm.bumpR === 0) { dm.bumpR = clamp(0.3 + sev * 0.03, 0.4, 1); dm.hangR = lx >= 0 ? 1 : -1; dm.tR = 0.5 + this.rnd() * 2.4; if (sev > 20) this.dropBumper(X, -1); }
+    // >>> EFFETS un moteur enfoncé ou un réservoir écrasé peut prendre feu (voir allume())
+    this.allume(X, sev, lz);
+    // <<< EFFETS
     return Math.max(0, gain) * 0.9;
   }
 
@@ -1115,7 +1140,9 @@ export class Crash {
     const out = (kind === 1 ? 2.5 + this.rnd() * 4.5 : 1 + this.rnd() * 2.5), up = kind === 2 ? 2.5 + Math.min(6, sp * 0.16) * this.rnd() : kind === 3 ? 2 + this.rnd() * 2.5 : 1 + this.rnd() * 3;
     vd += R[0] * ox * out + R[1] * up + (this.rnd() - 0.5) * 2; vy += R[3] * ox * out + Math.abs(R[4]) * up + 0.5; vs += R[6] * ox * out + R[7] * up + (this.rnd() - 0.5) * 2;
     if (kind === 2) { vs *= 0.72; vd *= 0.72; }                 // un capot arraché reste en arrière, il plane
-    const col = kind === 1 ? [0.03, 0.03, 0.032] : kind === 5 || kind === 6 ? [0.55, 0.56, 0.58] : this.paintOf(X);
+    // >>> EFFETS (peinture noircie si la voiture a brûlé)
+    const col = kind === 1 ? [0.03, 0.03, 0.032] : kind === 5 || kind === 6 ? [0.55, 0.56, 0.58] : this.peint(X);
+    // <<< EFFETS
     const i = this.piece(kind, X.s + rz, X.d + rx, X.y + ry, vs, vy, vd, def.h[0], def.h[1], def.h[2], col[0], col[1], col[2], kind === 1 ? 2 : kind === 5 || kind === 6 ? 1 : 0.5, 40);
     if (i < 0) return;
     const D = this.D, q = X.q;
@@ -1131,14 +1158,16 @@ export class Crash {
   }
   // Hauteur du sol en (s, d) : plat sur la chaussée, terrain ailleurs.
   gAt(s, d) { return d < 7.45 && d > -7.45 ? 0 : this.world.sol(s, d); }
+  // >>> EFFETS des éclats de toutes tailles : une poussière de verre qui part vite et haut, des morceaux plus gros qui retombent près de la tôle
   glassBurst(x, y, z, vx, vz, n, sp) {
     for (let i = 0; i < n; i++) {
-      const an = this.rnd() * 6.283, s = 0.5 + this.rnd() * sp;
-      this.emit(1, x + (this.rnd() - 0.5) * 1.3, y + this.rnd() * 0.5, z + (this.rnd() - 0.5) * 1.3, vx * (0.7 + this.rnd() * 0.3) + Math.cos(an) * s, 0.5 + this.rnd() * 4, vz * (0.7 + this.rnd() * 0.3) + Math.sin(an) * s,
-        3, 0.014 + this.rnd() * 0.026, 1, 1, 1, this.rnd(), this.rnd() * 6, (this.rnd() - 0.5) * 20, 1);
+      const an = this.fr() * 6.283, gros = this.fr() < 0.22, s = (0.5 + this.fr() * sp) * (gros ? 0.6 : 1), k = 0.7 + this.fr() * 0.3;
+      this.fx(1, 0, x + (this.fr() - 0.5) * 1.3, y + this.fr() * 0.5, z + (this.fr() - 0.5) * 1.3, vx * k + Math.cos(an) * s, 0.5 + this.fr() * (gros ? 2.6 : 4.6), vz * k + Math.sin(an) * s,
+        3, gros ? 0.030 + this.fr() * 0.030 : 0.009 + this.fr() * 0.017, 1, 1, 1, 1, this.fr() * 6, (this.fr() - 0.5) * 24);
     }
     this.tGlass = this.tReal;
   }
+  // <<< EFFETS
   landing(b, vin) {
     b.tLand = 0.3;
     const a = this.toWorld(b.s, b.d, this._b), v = this.velWorld(a.th, b.vs, b.vd, this._v), dm = b.dm;
@@ -1156,11 +1185,15 @@ export class Crash {
       }
     }
     if (Math.abs(b.s - this.pb.s) > 70) return;
-    for (let i = 0; i < 4 + vin * 1.5; i++) {
-      const g = 0.58 + this.rnd() * 0.15;
-      this.emit(3, a.x + (this.rnd() - 0.5) * 3, g0 + 0.2, a.z + (this.rnd() - 0.5) * 3, v.vx * 0.2 + (this.rnd() - 0.5) * 4, 0.4 + this.rnd(), v.vz * 0.2 + (this.rnd() - 0.5) * 4,
-        1.0 + this.rnd(), 0.5 + this.rnd() * 0.4, g * 1.05, g, g * 0.92, 0.28, this.rnd() * 6, this.rnd() - 0.5, 2.0);
-    }
+    // >>> EFFETS la caisse retombe : une couronne de poussière beige chassée au ras du sol, et des écailles de peinture
+    { const bvx = v.vx, bvz = v.vz, nb = Math.floor(clamp(2 + vin * 0.7, 3, 9));
+      for (let i = 0; i < nb; i++) {
+        const g = 0.52 + this.fr() * 0.12, an = (i + this.fr()) / nb * 6.283, sp = 1.5 + vin * 0.35 + this.fr() * 2;
+        this.fum(2, 1, a.x + Math.cos(an) * 1.2, g0 + 0.2, a.z + Math.sin(an) * 1.2, bvx * 0.25 + Math.cos(an) * sp, 0.3 + this.fr() * 0.6, bvz * 0.25 + Math.sin(an) * sp,
+          0.9 + this.fr() * 0.8, 0.32 + this.fr() * 0.25, g * 1.06, g * 0.95, g * 0.80, 0.24, 1.6 + vin * 0.1);
+      }
+      this.ecailles(b, a.x, g0 + 0.3, a.z, bvx * 0.6, bvz * 0.6, Math.floor(clamp(vin * 2, 4, 20)), 2 + vin * 0.2); }
+    // <<< EFFETS
     if (b.upY < 0.5) {
       dm.any = true; dm.glass = 2;
       if (b.upY < 0) dm.roof = Math.min(0.24, dm.roof + vin * 0.022);
@@ -1192,13 +1225,43 @@ export class Crash {
     P.kind[i] = kind; P.x[i] = x; P.y[i] = y; P.z[i] = z; P.vx[i] = vx; P.vy[i] = vy; P.vz[i] = vz;
     P.life[i] = life; P.max[i] = life; P.size[i] = size; P.r[i] = r; P.g[i] = g; P.b[i] = b; P.a[i] = a; P.rot[i] = rot; P.vrot[i] = vrot; P.aux[i] = aux; P.hits[i] = 0; P.gy[i] = this.gNow;
     if (y < this.gNow + 0.02) P.y[i] = this.gNow + 0.02;
+    // >>> EFFETS
+    P.typ[i] = 0; P.heat[i] = 0; P.seed[i] = this.fr();
+    // <<< EFFETS
+  }
+  // >>> EFFETS
+  // Une particule de n'importe quelle sorte (voir sh_fx.js), avec sa sorte fine, sa chaleur et sa graine. Renvoie son rang, ou -1.
+  fx(kind, typ, x, y, z, vx, vy, vz, life, size, r, g, b, a = 1, rot = 0, vrot = 0, aux = 1, heat = 0) {
+    const P = this.P;
+    if (P.n >= MAXP) return -1;
+    const i = P.n++;
+    P.kind[i] = kind; P.typ[i] = typ; P.x[i] = x; P.y[i] = y; P.z[i] = z; P.vx[i] = vx; P.vy[i] = vy; P.vz[i] = vz;
+    P.life[i] = life; P.max[i] = life; P.size[i] = size; P.r[i] = r; P.g[i] = g; P.b[i] = b; P.a[i] = a; P.rot[i] = rot; P.vrot[i] = vrot; P.aux[i] = aux; P.hits[i] = 0; P.gy[i] = this.gNow;
+    P.heat[i] = heat; P.seed[i] = this.fr();
+    if (kind !== 4 && kind !== 6 && y < this.gNow + 0.02) P.y[i] = this.gNow + 0.02;
+    return i;
+  }
+  // Une bouffée. typ : 0 fumée claire (gomme), 1 vapeur, 2 poussière, 3 fumée noire. prio : 0 à 3, voir FUM_MAX — ce qui compte le moins cède la place.
+  // grow : vitesse à laquelle elle s'étale (m/s) ; heat : chaleur (elle rougeoie, monte plus vite, puis noircit).
+  fum(typ, prio, x, y, z, vx, vy, vz, life, size, r, g, b, a, grow, heat = 0) {
+    if (this.nSmoke >= FUM_MAX[prio]) return -1;
+    const i = this.fx(3, typ, x, y, z, vx, vy, vz, life, size, r, g, b, a, this.fr() * 6.283, (this.fr() - 0.5) * 1.6, grow, heat);
+    if (i >= 0) this.nSmoke++;
+    return i;
+  }
+  // Une étincelle lancée à la vitesse (vx, vy, vz). typ : 0 courante, 1 fine et vive, 2 lourde (elle rebondit et se brise), -1 au hasard.
+  etinc(x, y, z, vx, vy, vz, typ = -1) {
+    const u = this.fr(), hot = 0.5 + this.fr() * 0.5;
+    if (typ < 0) typ = u < 0.50 ? 0 : u < 0.86 ? 1 : 2;
+    if (typ === 1) return this.fx(0, 1, x, y, z, vx * 1.45, vy * 1.45, vz * 1.45, 0.10 + this.fr() * 0.30, 0.004 + this.fr() * 0.006, 21 * hot, 14 * hot * hot, 6 * hot * hot * hot);
+    if (typ === 2) return this.fx(0, 2, x, y, z, vx * 0.6, vy * 0.6 + 0.8, vz * 0.6, 1.0 + this.fr() * 1.2, 0.013 + this.fr() * 0.013, 15 * hot, 5.5 * hot * hot, 0.9 * hot * hot * hot);
+    return this.fx(0, 0, x, y, z, vx, vy, vz, 0.25 + this.fr() * 0.75, 0.008 + this.fr() * 0.013, 16 * hot, 7.5 * hot * hot, 1.6 * hot * hot * hot);
   }
   spark(x, y, z, bvx, bvz, sp) {
-    const an = this.rnd() * 6.283, el = this.rnd() * 1.2, v = sp * (0.35 + this.rnd() * 0.9);
-    const hot = 0.5 + this.rnd() * 0.5;
-    this.emit(0, x, y, z, bvx * (0.3 + this.rnd() * 0.5) + Math.cos(an) * Math.cos(el) * v, Math.sin(el) * v * 0.9 + 0.6, bvz * (0.3 + this.rnd() * 0.5) + Math.sin(an) * Math.cos(el) * v,
-      0.25 + this.rnd() * 0.75, 0.010 + this.rnd() * 0.016, 16 * hot, 7.5 * hot * hot, 1.6 * hot * hot * hot, 1);
+    const an = this.fr() * 6.283, el = this.fr() * 1.2, v = sp * (0.35 + this.fr() * 0.9), k = 0.3 + this.fr() * 0.5;
+    this.etinc(x, y, z, bvx * k + Math.cos(an) * Math.cos(el) * v, Math.sin(el) * v * 0.9 + 0.6, bvz * k + Math.sin(an) * Math.cos(el) * v);
   }
+  // <<< EFFETS
   // Une pièce détachée, dans le repère de la route : boîte de demi-côtés (hx, hy, hz), ou cylindre d'axe x pour une roue.
   // mat : 0 mat, 0,5 tôle peinte, 1 chrome, 2 roue. Renvoie son rang, ou -1.
   piece(kind, s, d, y, vs, vy, vd, hx, hy, hz, r, g, b, mat, life) {
@@ -1213,6 +1276,9 @@ export class Crash {
     D.h[i * 3] = hx; D.h[i * 3 + 1] = hy; D.h[i * 3 + 2] = hz;
     D.col[i * 4] = r; D.col[i * 4 + 1] = g; D.col[i * 4 + 2] = b; D.col[i * 4 + 3] = mat;
     D.life[i] = life; D.rest[i] = 0; D.kind[i] = kind; D.idx[i] = 0; D.own[i] = 0; D.hero[i] = 0; D.tHit[i] = 0.25; D.g[i] = this.gAt(s, d);
+    // >>> EFFETS
+    D.sub[i] = 0; D.feu[i] = 0; this._dp = i;
+    // <<< EFFETS
     D.ctr[i * 3] = D.ctr[i * 3 + 1] = D.ctr[i * 3 + 2] = 0;
     return i;
   }
@@ -1248,6 +1314,10 @@ export class Crash {
   stepParticles(dt) {
     const P = this.P;
     let ns = 0;
+    // >>> EFFETS la brise de mer, vers la ville : elle couche les panaches et emporte les braises (repère du monde, là où est le joueur)
+    const wv = this.velWorld(this.world.road.at(this.world.p.s, this._a).th, 0.25, -0.8, this._v), wX = this.wX = wv.vx, wZ = this.wZ = wv.vz;
+    let nf = 0;
+    // <<< EFFETS
     for (let i = P.n - 1; i >= 0; i--) {
       P.life[i] -= dt;
       const k = P.kind[i];
@@ -1257,19 +1327,54 @@ export class Crash {
         if (i !== j) for (let f = 0; f < PF.length; f++) { const A = P[PF[f]]; A[i] = A[j]; }
         continue;
       }
-      if (k === 1 && P.hits[i] > 200) continue;                 // éclat de verre posé sur la route : il ne bouge plus
+      // >>> EFFETS
+      if (k === 4) nf++;
+      if (k === 4 || k === 6 || k === 7) {
+        // flamme, éclair, onde au sol : ils suivent leur élan ; l'onde court sur le sol en ralentissant
+        P.x[i] += P.vx[i] * dt; P.y[i] += P.vy[i] * dt; P.z[i] += P.vz[i] * dt;
+        if (k === 7) P.size[i] += P.aux[i] * dt * P.life[i] / P.max[i];
+        continue;
+      }
+      if ((k === 1 || k === 2) && P.hits[i] > 200) continue;    // éclat de verre ou écaille posés sur la route : ils ne bougent plus
+      // <<< EFFETS
       if (k === 3) {
-        const dr = Math.exp(-dt * 1.3);
-        P.vx[i] *= dr; P.vz[i] *= dr; P.vy[i] += (0.55 * P.aux[i] / 2 - P.vy[i]) * (1 - Math.exp(-dt * 1.2));
+        // >>> EFFETS chaque fumée a son allure : la noire monte en colonne, la vapeur file, la poussière reste au sol ; une bouffée chaude
+        // freine vite, gonfle et s'élève (le champignon d'une explosion), puis refroidit ; toutes penchent avec la brise
+        const ty = P.typ[i], h = P.heat[i], dr = Math.exp(-dt * (h > 0.25 ? 3.0 : 1.3)), hk = clamp((P.y[i] - P.gy[i]) / 3.5, 0.12, 1);
+        P.vx[i] = wX * hk + (P.vx[i] - wX * hk) * dr; P.vz[i] = wZ * hk + (P.vz[i] - wZ * hk) * dr;
+        const up = (ty === 3 ? 1.0 : ty === 1 ? 1.0 : ty === 2 ? 0.15 : 0.55 * P.aux[i] / 2) + h * 2.6;
+        P.vy[i] += (up - P.vy[i]) * (1 - Math.exp(-dt * (h > 0.25 ? 2.4 : 1.2)));
+        if (h > 0) { P.heat[i] = h * Math.exp(-dt / 0.46); P.size[i] += h * 1.5 * dt; }
+        // <<< EFFETS
         // >>> CAMÉRAS pendant un plan de crash les bouffées s'étalent deux fois moins : des panaches, pas une nappe qui noie l'image
         P.size[i] += P.aux[i] * dt * (0.4 + 0.6 * P.life[i] / P.max[i]) * (this.cam.on ? 0.5 : 1);
         // <<< CAMÉRAS
+      // >>> EFFETS une braise monte dans l'air chaud, ballottée ; une écaille de peinture papillonne ; le reste tombe
+      } else if (k === 0 && P.typ[i] === 3) {
+        const q = 1 - Math.exp(-dt * 1.4), ph = P.seed[i] * 40 + P.life[i] * 4.5;
+        P.vy[i] += (0.8 + 0.6 * Math.sin(ph * 1.7) - P.vy[i]) * q; P.vx[i] += (wX + Math.sin(ph) * 0.9 - P.vx[i]) * q; P.vz[i] += (wZ + Math.cos(ph * 1.3) * 0.9 - P.vz[i]) * q;
+      } else if (k === 2) {
+        const f = Math.exp(-dt * 1.7); P.vy[i] = (P.vy[i] - G * dt * 0.8) * f; P.vx[i] = wX * 0.3 + (P.vx[i] - wX * 0.3) * f; P.vz[i] = wZ * 0.3 + (P.vz[i] - wZ * 0.3) * f;
       } else P.vy[i] -= G * dt * (k === 0 ? 0.75 : 1);
+      // <<< EFFETS
       P.x[i] += P.vx[i] * dt; P.y[i] += P.vy[i] * dt; P.z[i] += P.vz[i] * dt; P.rot[i] += P.vrot[i] * dt;
       const floor = P.gy[i] + (k === 3 ? P.size[i] * 0.3 : 0.012);
       if (P.y[i] < floor) {
         P.y[i] = floor;
         if (k === 3) P.vy[i] = Math.abs(P.vy[i]) * 0.2;
+        // >>> EFFETS une goutte s'écrase et laisse sa tache ; une grosse étincelle rebondit plusieurs fois et se brise en petites ; une braise s'éteint
+        else if (k === 5) {
+          const sp = Math.hypot(P.vx[i], P.vz[i]) || 1, r = P.size[i] * (2.6 + 3.5 * P.seed[i]), ux = P.vx[i] / sp, uz = P.vz[i] / sp, e = Math.min(2.2, sp * 0.25);
+          this.gNow = P.gy[i];
+          this.addSkid(P.x[i] - ux * r, P.z[i] - uz * r, P.x[i] + ux * r * (1 + e), P.z[i] + uz * r * (1 + e), r * 2, 0.62, 4);
+          P.life[i] = 0;
+        } else if (k === 0 && P.typ[i] === 2 && P.hits[i] < 3 && P.vy[i] < -1.0) {
+          P.hits[i]++;
+          P.vy[i] *= -0.52; P.vx[i] *= 0.8; P.vz[i] *= 0.8;
+          this.gNow = P.gy[i];
+          for (let q = 0; q < 2; q++) this.etinc(P.x[i], floor + 0.01, P.z[i], P.vx[i] * 0.5 + (this.fr() - 0.5) * 2.4, P.vy[i] * (0.4 + this.fr() * 0.7), P.vz[i] * 0.5 + (this.fr() - 0.5) * 2.4, 1);
+        } else if (k === 0 && P.typ[i] === 3) { P.vy[i] = 0; P.life[i] = Math.min(P.life[i], 0.5); }
+        // <<< EFFETS
         else {
           P.vy[i] = -P.vy[i] * (k === 0 ? 0.42 : 0.30); P.vx[i] *= 0.72; P.vz[i] *= 0.72; P.vrot[i] *= 0.6;
           if (++P.hits[i] > (k === 0 ? 1 : 5) || Math.abs(P.vy[i]) < 0.35) {
@@ -1282,6 +1387,9 @@ export class Crash {
       }
     }
     this.nSmoke = ns;
+    // >>> EFFETS
+    this.nFl = nf;
+    // <<< EFFETS
   }
   stepDebris(dt) {
     const D = this.D, T = this.world;
@@ -1293,13 +1401,21 @@ export class Crash {
         if (i !== j) {
           D.s[i] = D.s[j]; D.d[i] = D.d[j]; D.y[i] = D.y[j]; D.life[i] = D.life[j]; D.rest[i] = D.rest[j];
           D.kind[i] = D.kind[j]; D.idx[i] = D.idx[j]; D.own[i] = D.own[j]; D.hero[i] = D.hero[j]; D.tHit[i] = D.tHit[j]; D.g[i] = D.g[j];
+          // >>> EFFETS
+          D.sub[i] = D.sub[j]; D.feu[i] = D.feu[j];
+          // <<< EFFETS
           for (let k = 0; k < 3; k++) { D.v[i * 3 + k] = D.v[j * 3 + k]; D.w[i * 3 + k] = D.w[j * 3 + k]; D.h[i * 3 + k] = D.h[j * 3 + k]; D.ctr[i * 3 + k] = D.ctr[j * 3 + k]; }
           for (let k = 0; k < 4; k++) { D.q[i * 4 + k] = D.q[j * 4 + k]; D.col[i * 4 + k] = D.col[j * 4 + k]; }
         }
         continue;
       }
+      // >>> EFFETS une pièce en flammes laisse un sillage de feu et de fumée, et brûle encore un moment là où elle retombe
+      if (D.feu[i] > 0) this.pieceEnFeu(i, dt);
+      // <<< EFFETS
       if (D.rest[i]) continue;
-      const v = i * 3, q = i * 4, roue = D.kind[i] === 1;
+      // >>> EFFETS (un enjoliveur roule et se couche comme une roue)
+      const v = i * 3, q = i * 4, roue = D.kind[i] === 1 || D.sub[i] === 2;
+      // <<< EFFETS
       D.v[v + 1] -= G * dt;
       D.d[i] += D.v[v] * dt; D.y[i] += D.v[v + 1] * dt; D.s[i] += D.v[v + 2] * dt;
       let qw = D.q[q], qx = D.q[q + 1], qy = D.q[q + 2], qz = D.q[q + 3];
@@ -1400,6 +1516,565 @@ export class Crash {
     }
   }
 
+  // >>> EFFETS
+  // ---------- effets : chocs, feu, explosion ----------
+  // Couleur d'une voiture telle qu'elle est maintenant : sa peinture, noircie si elle a brûlé.
+  peint(X) {
+    const p = this.paintOf(X), k = X.suie || 0;
+    return k > 0.02 ? [p[0] * (1 - k) + 0.012 * k, p[1] * (1 - k) + 0.011 * k, p[2] * (1 - k) + 0.010 * k] : p;
+  }
+  // Un éclair : pendant dur secondes, une lumière de rayon r (m) éclaire le sol et les carrosseries autour du point donné.
+  // (cr, cg, cb) : de combien elle multiplie la couleur de ce qu'elle touche, tout près.
+  lueur(x, y, z, r, cr, cg, cb, dur) {
+    if (this.lum.length >= 5) this.lum.shift();
+    this.lum.push({ x, y, z, r, cr, cg, cb, t: 0, dur });
+  }
+  // Où se trouve, dans le repère de la route, le point (lx, ly, lz) de la voiture X (son repère : x à droite, y en haut depuis le sol, z vers l'avant).
+  // Résultat dans this._q : s, d, y.
+  lieu(X, lx, ly, lz) {
+    const R = X.R, hy = ly - HC, q = this._q || (this._q = { s: 0, d: 0, y: 0 });
+    q.d = X.d + R[0] * lx + R[1] * hy + R[2] * lz; q.y = X.y + R[3] * lx + R[4] * hy + R[5] * lz; q.s = X.s + R[6] * lx + R[7] * hy + R[8] * lz;
+    return q;
+  }
+  // Des écailles de peinture et d'apprêt : légères, elles papillonnent, retombent et restent sur la chaussée.
+  ecailles(X, x, y, z, vx, vz, n, sp) {
+    const p = this.peint(X);
+    for (let i = 0; i < n; i++) {
+      const u = this.fr(), c = u < 0.62 ? p : u < 0.86 ? APPRET : NOIR, g = 0.75 + this.fr() * 0.5, an = this.fr() * 6.283, s = this.fr() * sp;
+      this.fx(2, 0, x + (this.fr() - 0.5) * 0.7, y + (this.fr() - 0.3) * 0.5, z + (this.fr() - 0.5) * 0.7, vx * (0.5 + this.fr() * 0.5) + Math.cos(an) * s, 0.8 + this.fr() * (2.5 + sp * 0.5), vz * (0.5 + this.fr() * 0.5) + Math.sin(an) * s,
+        3.5, 0.007 + this.fr() * 0.016, c[0] * g, c[1] * g, c[2] * g, 1, this.fr() * 6, (this.fr() - 0.5) * 26);
+    }
+  }
+  // Les optiques d'un feu volent en éclats teintés : orange (clignotants), rouge (feux arrière), clair (phares).
+  optiques(x, y, z, vx, vz, col, n, sp) {
+    for (let i = 0; i < n; i++) {
+      const an = this.fr() * 6.283, s = 0.5 + this.fr() * sp, k = 0.6 + this.fr() * 0.4, g = 0.8 + this.fr() * 0.4;
+      this.fx(1, 1, x + (this.fr() - 0.5) * 0.5, y + (this.fr() - 0.5) * 0.3, z + (this.fr() - 0.5) * 0.5, vx * k + Math.cos(an) * s, 0.8 + this.fr() * 3.6, vz * k + Math.sin(an) * s,
+        3, 0.012 + this.fr() * 0.022, col[0] * g, col[1] * g, col[2] * g, 1, this.fr() * 6, (this.fr() - 0.5) * 22);
+    }
+  }
+  // Un radiateur ou un réservoir crevé : le liquide gicle en gouttes, qui retombent en taches sur la chaussée ; une première éclaboussure sous le choc.
+  // (us, ud) : direction dans laquelle ça part, repère de la route.
+  giclee(s, d, y, vs, vd, us, ud, n, force, col) {
+    const a = this.toWorld(s, d, this._w), sn = Math.sin(a.th), cs = Math.cos(a.th), x = a.x, z = a.z;
+    const bx = sn * vs + cs * vd, bz = cs * vs - sn * vd, ux = sn * us + cs * ud, uz = cs * us - sn * ud;
+    for (let i = 0; i < n; i++) {
+      const an = this.fr() * 6.283, sp = force * (0.3 + this.fr() * 0.9), lat = (this.fr() - 0.5) * force * 1.3, g = 0.7 + this.fr() * 0.6;
+      this.fx(5, 0, x + (this.fr() - 0.5) * 0.5, y + (this.fr() - 0.5) * 0.25, z + (this.fr() - 0.5) * 0.5, bx * 0.6 + ux * sp - uz * lat + Math.cos(an) * 0.6, 0.6 + this.fr() * force * 0.75, bz * 0.6 + uz * sp + ux * lat + Math.sin(an) * 0.6,
+        4, 0.007 + this.fr() * 0.011, col[0] * g, col[1] * g, col[2] * g);
+    }
+    // l'embrun de la giclée : un voile clair qui retombe aussitôt
+    for (let i = 0; i < 3; i++) this.fum(1, 1, x + (this.fr() - 0.5) * 0.4, y + this.fr() * 0.2, z + (this.fr() - 0.5) * 0.4, bx * 0.6 + ux * force * 0.5 + (this.fr() - 0.5) * 2, 0.8 + this.fr() * 1.2, bz * 0.6 + uz * force * 0.5 + (this.fr() - 0.5) * 2,
+      0.5 + this.fr() * 0.4, 0.16 + this.fr() * 0.12, 0.62 + col[0], 0.66 + col[1], 0.60 + col[2], 0.30, 1.6);
+    // ce qui tombe tout de suite sous le choc : une grande éclaboussure et quelques autres autour, du côté où ça gicle
+    for (let i = 0; i < 4; i++) {
+      const r = i ? 0.10 + this.fr() * 0.16 : 0.26 + this.fr() * 0.2, an = this.fr() * 6.283, e = i ? 0.3 + this.fr() * 1.3 : 0, px = x + ux * e + (this.fr() - 0.5) * e, pz = z + uz * e + (this.fr() - 0.5) * e;
+      this.addSkid(px - Math.cos(an) * r, pz - Math.sin(an) * r, px + Math.cos(an) * r, pz + Math.sin(an) * r, r * 2, 0.6, 4);
+    }
+  }
+  // Tout ce que projette un choc au point (s, d, y) : éclair, gerbe d'étincelles, verre, optiques, peinture, poussière, débris reconnaissables, liquides.
+  // (ns, nd) : normale du contact, de A vers B ; (ts, td) : glissement de B contre A (m/s). B est nul pour un obstacle fixe.
+  choc(A, B, s, d, y, ns, nd, sev, ts, td) {
+    const a = this.toWorld(s, d, this._b), sn = Math.sin(a.th), cs = Math.cos(a.th), cx = a.x, cz = a.z;
+    const vms = B ? (A.vs + B.vs) * 0.5 : A.vs * 0.5, vmd = B ? (A.vd + B.vd) * 0.5 : A.vd * 0.5;
+    const vx = sn * vms + cs * vmd, vz = cs * vms - sn * vmd;                        // vitesse moyenne des deux caisses, repère du monde
+    const nwx = sn * ns + cs * nd, nwz = cs * ns - sn * nd;                          // la normale, repère du monde
+    const tl = Math.hypot(ts, td), gl = Math.min(1, tl / 12), twx = tl > 0.01 ? (sn * ts + cs * td) / tl : 0, twz = tl > 0.01 ? (cs * ts - sn * td) / tl : 0;
+    const k = clamp((sev - 3) / 22, 0, 1);
+    this.gNow = this.gAt(s, d);
+    // l'éclair : bref, blanc, il éclaire la tôle autour
+    if (sev > 5.5) {
+      this.fx(6, 0, cx, y + 0.1, cz, vx, 0, vz, 0.030 + 0.030 * k, 0.45 + 1.0 * k, 13 + 20 * k, 10 + 14 * k, 5.5 + 7 * k, 1, this.fr() * 6.283);
+      this.lueur(cx, y + 0.35, cz, 3 + 4 * k, 2 + 9 * k, 1.5 + 6 * k, 0.7 + 2.6 * k, 0.030 + 0.035 * k);
+    }
+    // la gerbe : elle jaillit du plan de contact, en éventail, couchée dans le sens du glissement ; fines et vives, courantes, lourdes qui rebondissent
+    const nE = Math.floor(clamp(sev * 1.2 + (tl > 5 ? tl * 1.5 : 0), 3, 84)), sp = 3 + sev * 0.40;
+    for (let i = 0; i < nE; i++) {
+      const an = this.fr() * 6.283, ca = Math.cos(an), up = Math.sin(an), w = (this.fr() - 0.5) * 0.9, g = gl * this.fr() * 1.3, v = sp * (0.3 + this.fr() * 1.0), q = 0.35 + this.fr() * 0.5;
+      this.etinc(cx, y + (this.fr() - 0.5) * 0.3, cz, vx * q + (-nwz * ca + nwx * w + twx * g) * v, (up < -0.25 ? -up * 0.5 : up) * v * 0.9 + 0.5, vz * q + (nwx * ca + nwz * w + twz * g) * v);
+    }
+    // le verre, et les optiques des feux quand le choc est à un bout d'une voiture
+    if (sev > 6) this.glassBurst(cx, y + 0.35, cz, vx, vz, Math.floor(clamp(sev * 3.2, 18, 110)), 3 + sev * 0.2);
+    for (let q = 0; q < 2; q++) {
+      const X = q ? B : A;
+      if (!X) continue;
+      const lz = (s - X.s) * Math.cos(X.yaw) + (d - X.d) * Math.sin(X.yaw), bout = lz > 1.5 ? 1 : lz < -1.5 ? -1 : 0, dm = X.dm;
+      if (sev > 4.5 && bout) {
+        const nb = Math.floor(clamp(sev * 0.9, 5, 22));
+        if (bout > 0) { this.optiques(cx, y + 0.1, cz, vx, vz, ORANGE, nb >> 1, 2 + sev * 0.16); this.optiques(cx, y + 0.1, cz, vx, vz, [0.9, 0.95, 0.9], nb >> 1, 2 + sev * 0.16); }
+        else this.optiques(cx, y + 0.1, cz, vx, vz, ROUGE, nb, 2 + sev * 0.16);
+      }
+      // le radiateur crève (liquide de refroidissement, vert), un carter se fend (huile), un réservoir fuit (essence, ambrée)
+      if (sev > 7.5 && bout && X.nGic < 2 && (bout > 0 ? dm.front > 0.13 : dm.rear > 0.20)) {
+        X.nGic++;
+        const sg = X === A ? 1 : -1, col = bout < 0 ? [0.20, 0.13, 0.03] : X.nGic > 1 ? [0.02, 0.016, 0.012] : [0.08, 0.20, 0.05];
+        this.giclee(s, d, y - 0.12, X.vs, X.vd, ns * sg * 0.3 + (this.fr() - 0.5), nd * sg * 0.3 + (this.fr() - 0.5), 9 + Math.floor(k * 17), 2.2 + sev * 0.13, col);
+      }
+      this.ecailles(X, cx, y, cz, vx, vz, Math.floor(clamp(sev * 0.75, 3, 22)), 1.5 + sev * 0.16);
+    }
+    // la poussière de la route et des tôles, chassée de part et d'autre
+    for (let i = 0, nb = 3 + Math.floor(k * 6); i < nb; i++) {
+      const g = 0.56 + this.fr() * 0.14, ca = (this.fr() < 0.5 ? -1 : 1) * (1.5 + this.fr() * 3.5) * (0.5 + k), w = (this.fr() - 0.5) * 2;
+      this.fum(2, 1, cx + (this.fr() - 0.5), Math.max(this.gNow + 0.3, y - 0.3 + this.fr() * 0.5), cz + (this.fr() - 0.5), vx * 0.3 - nwz * ca + nwx * w, 0.5 + this.fr() * 1.3, vz * 0.3 + nwx * ca + nwz * w,
+        0.8 + this.fr() * 0.8, 0.26 + this.fr() * 0.3, g * 1.04, g * 0.97, g * 0.88, 0.42 + 0.22 * k, 1.8 + 1.8 * k);
+    }
+    this.debris(A, B, s, d, y, sev, vms, vmd);
+  }
+  // Les débris d'un choc : tôle peinte déchirée, plastique noir de la calandre, baguettes chromées, morceaux d'optiques, tronçons de pare-chocs, enjoliveurs.
+  debris(A, B, s, d, y, sev, vms, vmd) {
+    const D = this.D, n = Math.floor(clamp(sev * 0.5, 2, 11));
+    const lance = (X, kind, hx, hy, hz, col, mat, vie) => {
+      const an = this.fr() * 6.283, sp = 1 + this.fr() * (2.5 + sev * 0.22);
+      return this.piece(kind, s + (this.fr() - 0.5) * 0.8, d + (this.fr() - 0.5) * 0.8, y + this.fr() * 0.3, vms + Math.cos(an) * sp, 1.2 + this.fr() * (2 + sev * 0.12), vmd + Math.sin(an) * sp, hx, hy, hz, col[0], col[1], col[2], mat, vie);
+    };
+    for (let i = 0; i < n; i++) {
+      const X = B && this.fr() < 0.5 ? B : A, r = this.fr();
+      const lz = (s - X.s) * Math.cos(X.yaw) + (d - X.d) * Math.sin(X.yaw);
+      if (r < 0.30) lance(X, 0, 0.04 + this.fr() * 0.10, 0.005 + this.fr() * 0.006, 0.03 + this.fr() * 0.08, this.peint(X), 0.5, 16 + this.fr() * 10);
+      else if (r < 0.52) lance(X, 0, 0.022 + this.fr() * 0.05, 0.012 + this.fr() * 0.022, 0.022 + this.fr() * 0.05, NOIR, 0, 16 + this.fr() * 10);
+      else if (r < 0.68) lance(X, 0, 0.07 + this.fr() * 0.15, 0.007, 0.011, CHROME, 1, 18 + this.fr() * 8);
+      else {
+        // un morceau d'optique : rouge à l'arrière, orange ou clair à l'avant et sur les flancs
+        const col = lz < -1.3 ? ROUGE : this.fr() < 0.6 ? ORANGE : [0.78, 0.84, 0.82];
+        const j = lance(X, 0, 0.022 + this.fr() * 0.04, 0.005 + this.fr() * 0.007, 0.018 + this.fr() * 0.03, col, 3, 18 + this.fr() * 8);
+        if (j >= 0) D.sub[j] = 3;
+      }
+    }
+    for (let q = 0; q < 2; q++) {
+      const X = q ? B : A;
+      if (!X) continue;
+      const cy = Math.cos(X.yaw), sy = Math.sin(X.yaw), lz = (s - X.s) * cy + (d - X.d) * sy, lx = -(s - X.s) * sy + (d - X.d) * cy;
+      // le pare-chocs chromé casse : un ou deux tronçons, parfois un butoir
+      if (sev > 9 && Math.abs(lz) > 1.6) {
+        for (let i = 0, nb = 1 + (sev > 17 ? 1 : 0) + (this.fr() < 0.4 ? 1 : 0); i < nb; i++) { const j = lance(X, 0, 0.09 + this.fr() * 0.17, 0.045, 0.05, CHROME, 1, 22 + this.fr() * 8); if (j >= 0) D.sub[j] = 1; }
+        if (this.fr() < 0.5) { const j = lance(X, 0, 0.032, 0.075, 0.035, CHROME, 1, 22); if (j >= 0) D.sub[j] = 1; }
+      }
+      // un enjoliveur saute de la roue la plus proche du choc et part en roulant
+      if (sev > 7.5 && X.upY > 0.5) for (let i = 0; i < 4; i++) {
+        if ((X.enj >> i) & 1 || X.dm.parts.wheels[i] || Math.hypot(lx - WHEELS[i][0], lz - WHEELS[i][1]) > 1.25 || this.fr() > 0.5) continue;
+        X.enj |= 1 << i;
+        const sd = WHEELS[i][0] > 0 ? 1 : -1, p = this.lieu(X, WHEELS[i][0] + sd * 0.14, 0.335, WHEELS[i][1]), R = X.R, out = 2 + this.fr() * 3.5;
+        const j = this.piece(0, p.s, p.d, p.y, X.vs * 0.8 + R[6] * sd * out + (this.fr() - 0.5) * 2, 1 + this.fr() * 2.5, X.vd * 0.8 + R[0] * sd * out + (this.fr() - 0.5) * 2, 0.012, 0.178, 0.178, 0.6, 0.6, 0.62, 2, 30);
+        if (j < 0) continue;
+        D.sub[j] = 2;
+        // il part debout, comme la roue qui le portait
+        const q0 = X.q; D.q[j * 4] = q0[0]; D.q[j * 4 + 1] = q0[1]; D.q[j * 4 + 2] = q0[2]; D.q[j * 4 + 3] = q0[3];
+        D.w[j * 3] = (this.fr() - 0.5) * 6; D.w[j * 3 + 1] = (this.fr() - 0.5) * 6; D.w[j * 3 + 2] = (this.fr() - 0.5) * 6;
+      }
+    }
+  }
+
+  // Un nouvel accident commence : son sort est tiré ici. Un peu plus d'un sur quatre peut finir en explosion (la première épave très abîmée
+  // par un gros choc prend feu, mèche allumée), un sur cinq en simple incendie, les autres ne brûlent pas. Encore faut-il qu'une voiture soit
+  // assez abîmée, par un choc assez violent ; et une explosion met parfois le feu à sa voisine, qui saute à son tour. Mesuré sur de longues
+  // séries : entre un gros accident sur trois et un sur quatre explose, un sur deux brûle.
+  debutAccident() {
+    this.accOuvert = true;
+    this.stats.accidents++;
+    this.accGros = false; this.accFeuVu = false; this.accBoumVu = false;
+    // (le tirage dépend aussi de l'endroit : sinon le premier accident d'une partie aurait toujours le même sort)
+    this.fS = (this.fS ^ Math.imul(Math.floor(this.pb.s * 3.7) | 0, 0x9E3779B1)) | 0; this.fr();
+    const u = this.fr(), v = this.fr();
+    if (this.boum) { this.feuLeft = this.boum === '0' ? 0 : 3; this.boumLeft = this.boum === '1' ? 3 : 0; }
+    else { this.boumLeft = u < P_BOUM ? 1 : 0; this.feuLeft = u < P_BOUM ? 2 : u < P_FEU ? (v < 0.3 ? 2 : 1) : 0; }
+  }
+  eteint(b) { b.feuT = 0; b.feu = 0; b.feuDur = 0; b.meche = 0; b.explose = false; b.boumFin = false; b.suie = 0; b.colT = 0; b.vuBoum = false; b.nGic = 0; b.enj = 0; }
+  // La voiture X vient d'encaisser un choc (violence sev, à l'abscisse lz de son repère). Moteur enfoncé ou réservoir écrasé : elle peut prendre feu,
+  // après un instant de fumée noire ; si le sort de l'accident le veut (voir debutAccident()), ce feu a une mèche — il finira en explosion.
+  // Une voiture déjà en feu qu'on percute de nouveau saute aussitôt.
+  // La voiture du joueur ne brûle qu'une fois hors d'usage, et n'explose jamais avant la fin de la séquence : arrêtée pour de bon (voir feux()).
+  allume(X, sev, lz) {
+    const dm = X.dm, pb = this.pb;
+    if (this.playerDyn && !this.accOuvert) this.debutAccident();      // (le premier choc de l'accident : son sort se tire maintenant)
+    if (this.boum === '0' || Math.abs(X.s - pb.s) > 90 || X.explose) return;
+    if (X.feuDur > 0 || X.feuT > 0) {
+      if (X !== pb && X.meche === 0 && sev > 11 && this.boumLeft > 0) { X.meche = 0.10 + this.fr() * 0.25; this.boumLeft--; }
+      return;
+    }
+    const avant = dm.front > (X === pb ? 0.42 : 0.38) && lz > 1.2, arriere = dm.rear > (X === pb ? 0.30 : 0.25) && lz < -1.2;
+    if (!(avant || arriere) || sev < (X === pb ? 13 : 12)) return;
+    if (this.feuLeft <= 0) return;
+    this.feuLeft--;
+    X.feuZ = avant ? 1 : -1;
+    X.feuT = 0.35 + this.fr() * 1.0;
+    X.smoke = Math.max(X.smoke, 8);
+    if (this.boumLeft > 0 && sev > (X === pb ? 15 : 13)) {
+      // (la voiture du joueur : une fois sur quatre ou cinq seulement, et à la toute fin — sinon elle brûle sans plus, et l'explosion reste à prendre)
+      if (X !== pb) { this.boumLeft--; X.meche = 1.3 + this.fr() * 2.2; }      // (la mèche ne brûle qu'une fois le feu pris)
+      else if (this.boum === '1' || this.fr() < 0.22) { this.boumLeft--; X.boumFin = true; }
+    }
+  }
+  // Par image : les feux prennent, brûlent, noircissent la tôle, s'éteignent ; les mèches se consument ; les éclairs passent.
+  feux(dt) {
+    const pb = this.pb;
+    let lvl = 0;
+    this.nLumFeu = 0;
+    for (let i = -1; i < this.bodies.length; i++) {
+      const b = i < 0 ? pb : this.bodies[i];
+      if (!(b.feuT > 0 || b.feuDur > 0 || b.feu > 0)) continue;
+      if (b.feuT > 0) {
+        b.feuT -= dt;
+        if (b.feuT > 0) continue;
+        b.feuT = 0; b.feuDur = 10 + this.fr() * 6;
+        this.stats.incendies++;
+        if (this.playerDyn && !this.accFeuVu) { this.accFeuVu = true; this.stats.accFeu++; }
+      }
+      const cible = b.feuDur > 0 ? (b.explose ? 0.35 + 0.65 * Math.min(1, b.feuDur / 6) : Math.min(1, b.feuDur / 3)) : 0;
+      if (b.feuDur > 0) b.feuDur -= dt;
+      b.feu += (cible - b.feu) * (1 - Math.exp(-dt / (cible > b.feu ? 0.7 : 1.5)));
+      if (b.feuDur <= 0 && b.feu < 0.04) { b.feu = 0; b.smoke = Math.max(b.smoke, 5); continue; }
+      b.suie = Math.min(1, b.suie + dt * 0.13 * b.feu);
+      const dist = Math.hypot(b.s - pb.s, b.d - pb.d);
+      // la voiture du joueur : seulement une fois la séquence jouée — elle est arrêtée pour de bon, en flammes ; alors sa mèche s'allume, courte
+      if (b === pb && b.boumFin && !b.explose && b.meche === 0 && this.playerDyn && !this.fadePhase && b.feu > 0.6 && (this.stopT || 0) > 0.8 && this.tDyn > 2.5) { b.boumFin = false; b.meche = 0.6; }
+      if (b.meche !== 0) {
+        b.meche -= dt;
+        // la mèche arrive au bout tout près de notre épave : l'accident n'est pas fini (ni gros plan final, ni fondu avant l'explosion)
+        if (b.meche < 1.6 && dist < 45 && this.playerDyn && !this.fadePhase) this.tChoc = this.tReal;
+        // juste avant : la caméra de crash, si elle tourne, vient se placer (une demande de plan comme une autre, voir shot())
+        // (A et B sont la même épave : c'est elle que la caméra suit, comme pour un choc entre deux autres voitures)
+        if (b.meche < 0.8 * this.ts && !b.vuBoum && this.cam.on && this.playerDyn && !this.fadePhase && dist < 45) {
+          b.vuBoum = true;
+          this.shot({ s: b.s, d: b.d, y: 0.8, A: b, B: b === pb ? null : b, kind: 'suite', dir: b.vs >= 0 ? 1 : -1, sev: 24, side: b.d > 1.2 ? -1 : 1 }, 1.0);
+        }
+        // (pas en plein vol : la mèche attend que l'épave soit retombée, deux secondes et demie au plus)
+        if (b.meche <= 0) { if (b.y > HC + 0.45 && b.meche > -2.5) b.meche = Math.min(b.meche, -1e-3); else { b.meche = 0; this.explosion(b); } }
+      }
+      if (dist < 95) { this.brule(b, dt, dist > 40); lvl = Math.max(lvl, b.feu * clamp(1.25 - dist / 55, 0, 1)); }
+    }
+    this.feuLvl = lvl;
+    for (let i = this.lum.length - 1; i >= 0; i--) { const L = this.lum[i]; L.t += dt; if (L.t >= L.dur) this.lum.splice(i, 1); }
+  }
+  // Une voiture qui brûle : des flammes qui lèchent la tôle là où est le foyer, des braises, une colonne de fumée noire qui rougeoie à sa base,
+  // et sa lueur sur le sol et les voitures voisines.
+  brule(b, dt, loin = false) {
+    const F = b.feu, dm = b.dm, R = b.R, tout = b.explose;
+    const a = this.toWorld(b.s, b.d, this._b), sn = Math.sin(a.th), cs = Math.cos(a.th), ax = a.x, az = a.z;
+    const bvx = sn * b.vs + cs * b.vd, bvz = cs * b.vs - sn * b.vd;
+    this.gNow = this.gAt(b.s, b.d);
+    // un point du foyer, dans le repère du monde
+    let px = 0, py = 0, pz = 0;
+    const foyer = () => {
+      let lx = (this.fr() - 0.5) * 1.5, ly, lz;
+      const z = tout ? (this.fr() < 0.4 ? 1 : this.fr() < 0.5 ? -1 : 0) : b.feuZ;
+      if (z > 0) { lz = 0.80 + this.fr() * (1.30 - dm.front); ly = dm.parts.hood ? 0.60 + this.fr() * 0.2 : 0.84 + this.fr() * 0.08; }
+      else if (z < 0) { lz = -2.20 + dm.rear + this.fr() * 0.95; ly = this.fr() < 0.35 ? 0.30 : 0.88; if (ly < 0.5) lx = (this.fr() < 0.5 ? -1 : 1) * (0.75 + this.fr() * 0.2); }
+      else { lz = -0.9 + this.fr() * 1.5; ly = this.fr() < 0.5 ? 0.98 : 1.26 - dm.roof; lx *= 1.15; }
+      const hy = ly - HC, rd = R[0] * lx + R[1] * hy + R[2] * lz, rs = R[6] * lx + R[7] * hy + R[8] * lz;
+      px = ax + sn * rs + cs * rd; pz = az + cs * rs - sn * rd; py = Math.max(this.gNow + 0.15, b.y + R[3] * lx + R[4] * hy + R[5] * lz);
+    };
+    const mx = -bvx * 0.045 + this.wX * 0.22, mz = -bvz * 0.045 + this.wZ * 0.22;      // les flammes se couchent dans le vent de la course et la brise
+    b.eFl += dt * (tout ? 70 : 56) * F;
+    while (b.eFl >= 1) {
+      b.eFl -= 1;
+      if (this.nFl >= FLAMMES_MAX) continue;
+      foyer();
+      // une fois sur deux le corps du brasier, trapu, sinon une langue qui monte
+      const corps = this.fr() < 0.5, w = (corps ? 0.26 + this.fr() * 0.24 : 0.14 + this.fr() * 0.2) * (0.55 + 0.6 * F) * (tout ? 1.25 : 1), h = w * (corps ? 1.5 + this.fr() * 0.9 : 2.6 + this.fr() * 2.0);
+      this.fx(4, corps ? 1 : 0, px, py - 0.08, pz, bvx, 0.2 + this.fr() * 0.8, bvz, 0.24 + this.fr() * 0.22, w, mx * h, h, mz * h, 1, 0, 0, 1, 0.8 + 0.45 * this.fr());
+      this.nFl++;
+    }
+    b.eBr += dt * 7 * F;
+    while (b.eBr >= 1) {
+      b.eBr -= 1;
+      foyer();
+      const hot = 0.6 + this.fr() * 0.4;
+      this.fx(0, 3, px, py + 0.3, pz, bvx * 0.5 + (this.fr() - 0.5) * 1.6, 1.5 + this.fr() * 2.6, bvz * 0.5 + (this.fr() - 0.5) * 1.6, 1.2 + this.fr() * 1.8, 0.010 + this.fr() * 0.012, 15 * hot, 5 * hot * hot, 0.7 * hot);
+    }
+    // (peu de bouffées, mais grosses et denses : la colonne monte à quatre ou cinq mètres, penche avec la brise et s'efface)
+    b.eFn += dt * (4 + 4 * F) * (loin ? 0.5 : 1);
+    while (b.eFn >= 1) {
+      b.eFn -= 1;
+      foyer();
+      const g = 0.016 + this.fr() * 0.02;
+      this.fum(3, 2, px, py + 0.15 + this.fr() * 0.6, pz, bvx * 0.6 + (this.fr() - 0.5) * 0.6, 1.0 + this.fr() * 0.8, bvz * 0.6 + (this.fr() - 0.5) * 0.6, 2.3 + this.fr() * 1.2, 0.34 + this.fr() * 0.2, g * 1.1, g, g * 0.92, 1.25, 0.55 + this.fr() * 0.3, 0.28 * F);
+    }
+    // après l'explosion : la colonne brûlante qui nourrit le champignon
+    if (b.colT > 0) {
+      b.colT -= dt;
+      if (this.fr() < dt * 9) {
+        const g = 0.02 + this.fr() * 0.02;
+        this.fum(3, 3, ax + (this.fr() - 0.5) * 1.6, b.y + 0.6, az + (this.fr() - 0.5) * 1.6, bvx * 0.3, 4.5 + this.fr() * 2.5, bvz * 0.3, 2.2 + this.fr() * 1.2, 0.5 + this.fr() * 0.25, g * 1.1, g, g * 0.92, 1.2, 0.3, 0.8 + this.fr() * 0.3);
+      }
+    }
+    // la mèche arrive au bout : le moteur crache des étincelles
+    if (b.meche > 0 && b.meche < 0.7 && this.fr() < dt * 26) { foyer(); this.etinc(px, py + 0.1, pz, bvx + (this.fr() - 0.5) * 5, 3 + this.fr() * 6, bvz + (this.fr() - 0.5) * 5, this.fr() < 0.6 ? 1 : 0); }
+    // la lueur : elle vacille
+    if (this.nLumFeu < 2) {
+      const t = this.tSim * 9 + b.id * 3.1, vac = 0.72 + 0.16 * Math.sin(t) + 0.12 * Math.sin(t * 2.7 + 1.3), k = F * vac * (tout ? 1.5 : 1);
+      const L = this.lumFeu[this.nLumFeu] || (this.lumFeu[this.nLumFeu] = {});
+      const lz = tout ? 0 : b.feuZ > 0 ? 1.4 - dm.front * 0.5 : -1.7, hy = 1.55 - HC;
+      const rd = R[1] * hy + R[2] * lz, rs = R[7] * hy + R[8] * lz;
+      L.x = ax + sn * rs + cs * rd; L.z = az + cs * rs - sn * rd; L.y = Math.max(this.gNow + 0.9, b.y + R[4] * hy + R[5] * lz);
+      L.r = 5 + 2.5 * F; L.cr = 5.2 * k; L.cg = 1.7 * k; L.cb = 0.2 * k;
+      this.nLumFeu++;
+    }
+  }
+  // Une pièce en flammes (rang i) : son sillage de feu et de fumée en vol, quelques flammes là où elle est retombée.
+  pieceEnFeu(i, dt) {
+    const D = this.D;
+    D.feu[i] -= dt;
+    if (D.feu[i] <= 0) { D.feu[i] = 0; return; }
+    const vol = !D.rest[i], k = Math.min(1, D.feu[i] / 1.2);
+    if (Math.abs(D.s[i] - this.pb.s) > 80 || this.fr() > dt * (vol ? 34 : 13) * k) return;
+    const a = this.toWorld(D.s[i], D.d[i], this._w), sn = Math.sin(a.th), cs = Math.cos(a.th), v = i * 3;
+    const vx = sn * D.v[v + 2] + cs * D.v[v], vz = cs * D.v[v + 2] - sn * D.v[v], t = Math.max(D.h[v], D.h[v + 2]);
+    this.gNow = D.g[i];
+    if (this.nFl < FLAMMES_MAX) {
+      const w = (0.07 + t * 0.5 + this.fr() * 0.08) * (0.6 + 0.4 * k), h = w * (2.2 + this.fr() * 1.6);
+      this.fx(4, 0, a.x, D.y[i], a.z, vx * 0.55, D.v[v + 1] * 0.4 + 0.4, vz * 0.55, 0.26 + this.fr() * 0.26, w, (-vx * 0.02 + this.wX * 0.2) * h, h, (-vz * 0.02 + this.wZ * 0.2) * h, 1, 0, 0, 1, 0.7 + 0.4 * this.fr());
+      this.nFl++;
+    }
+    if (this.fr() < 0.32) { const g = 0.03 + this.fr() * 0.03; this.fum(3, 2, a.x, D.y[i] + 0.1, a.z, vx * 0.3, 0.6 + this.fr() * 0.6, vz * 0.3, 1.2 + this.fr() * 0.8, 0.10 + t * 0.6, g, g, g, 0.5, 0.35, 0.25); }
+  }
+  // L'explosion de la voiture X : éclair, boule de feu qui se déploie puis monte et noircit en champignon, onde de choc au sol, gerbe, verre, débris
+  // en flammes ; capot, coffre et portières soufflés ; l'épave saute sur place et reste calcinée ; tout ce qui est proche est poussé (voir souffle()).
+  explosion(X) {
+    const pb = this.pb, dm = X.dm, D = this.D;
+    X.explose = true; X.meche = 0; X.boumFin = false; X.suie = 1; X.feuZ = 0; X.feuT = 0; X.feu = 1; X.feuDur = 9 + this.fr() * 5; X.smoke = 0; X.colT = 0.75;
+    this.stats.explosions++;
+    if (X === pb) this.stats.explosionsJoueur = (this.stats.explosionsJoueur || 0) + 1;
+    if (this.playerDyn && !this.accBoumVu) { this.accBoumVu = true; this.stats.accBoum++; }
+    // l'épave saute sur place
+    X.sleep = false; X.still = 0; X.gele = false; X.nDes = 0;
+    X.vy = Math.min(5.2, Math.max(X.vy, 0) * 0.5 + 3.3 + this.fr() * 1.5);
+    X.w[0] += (this.fr() - 0.5) * 3.0; X.w[2] += (this.fr() - 0.5) * 3.4; X.w[1] += (this.fr() - 0.5) * 1.4;
+    X.vs += (this.fr() - 0.5) * 2; X.vd += (this.fr() - 0.5) * 2;
+    // plus une vitre, plus un feu ; capot, coffre, portières et parfois une roue sont soufflés, en flammes
+    dm.any = true; dm.glass = 2; dm.lamps = 3; dm.hood = 1; dm.trunk = Math.max(dm.trunk, 0.7); dm.steam = 0; dm.leak = 0;
+    const part = (kind, idx, up, out) => {
+      this._dp = -1; this.detach(X, kind, idx);
+      const j = this._dp;
+      if (j < 0) return;
+      D.v[j * 3 + 1] += up; D.v[j * 3] *= out; D.v[j * 3 + 2] *= out;
+      D.feu[j] = 2.5 + this.fr() * 3.5;
+    };
+    if (!dm.parts.hood) part(2, 0, 6 + this.fr() * 3.5, 1.4);
+    if (!dm.parts.trunk && this.fr() < 0.75) part(3, 0, 4.5 + this.fr() * 3, 1.5);
+    for (let sd = 0; sd < 2; sd++) if (!dm.parts.doors[sd] && this.fr() < 0.6) part(4, sd, 2 + this.fr() * 2.5, 2.4);
+    for (let i = 0; i < 4; i++) { if (!dm.parts.wheels[i] && this.fr() < 0.28) part(1, i, 2.5 + this.fr() * 3, 1.6); else dm.wheels[i] = Math.max(dm.wheels[i], 0.6); }
+    if (dm.bumpF < 1.5 && this.fr() < 0.6) this.dropBumper(X, 1);
+    if (dm.bumpR < 1.5 && this.fr() < 0.6) this.dropBumper(X, -1);
+    this.souffle(X, 13);
+    const dist = Math.hypot(X.s - pb.s, X.d - pb.d);
+    if (dist > 120) return;
+    const a = this.toWorld(X.s, X.d, this._b), sn = Math.sin(a.th), cs = Math.cos(a.th), x = a.x, z = a.z, y = X.y + 0.2;
+    const g0 = this.gNow = this.gAt(X.s, X.d), bvx = (sn * X.vs + cs * X.vd) * 0.3, bvz = (cs * X.vs - sn * X.vd) * 0.3;
+    const cam = this.camRef, crx = cam ? cam.r[0] : 1, crz = cam ? cam.r[2] : 0;
+    // l'éclair, et sa lumière sur tout le carrefour
+    this.fx(6, 0, x, y + 0.6, z, 0, 0, 0, 0.045, 4.0, 30, 24, 13, 1, this.fr() * 6.283);
+    this.lueur(x, y + 2.2, z, 28, 60, 34, 12, 0.20);
+    // l'onde de choc, et la poussière qu'elle chasse au ras du sol
+    this.fx(7, 0, x, g0 + 0.04, z, 0, 0, 0, 0.42, 1.2, 0.60, 0.56, 0.50, 0.42, 0, 0, 58);
+    for (let i = 0; i < 10; i++) {
+      const an = (i + this.fr()) / 10 * 6.283, sp = 9 + this.fr() * 6, g = 0.50 + this.fr() * 0.1;
+      this.fum(2, 1, x + Math.cos(an) * 1.6, g0 + 0.3, z + Math.sin(an) * 1.6, Math.cos(an) * sp, 0.3 + this.fr() * 0.5, Math.sin(an) * sp, 1.0 + this.fr() * 0.6, 0.4 + this.fr() * 0.25, g * 1.05, g * 0.96, g * 0.84, 0.24, 2.2);
+    }
+    // la boule de feu : des volutes brûlantes lancées en tous sens, que leur chaleur fait monter ; elles roulent vers l'extérieur
+    for (let i = 0; i < 15; i++) {
+      const an = this.fr() * 6.283, el = 0.25 + this.fr() * 1.2, sp = 3.5 + this.fr() * 5, dx = Math.cos(an) * Math.cos(el), dy = Math.sin(el), dz = Math.sin(an) * Math.cos(el), g = 0.028 + this.fr() * 0.03;
+      const j = this.fum(3, 3, x + dx * 0.8, y + 0.5 + dy * 0.6, z + dz * 0.8, bvx + dx * sp, dy * sp * 0.75 + 1.2, bvz + dz * sp, 2.5 + this.fr() * 1.5, 0.50 + this.fr() * 0.22, g * 1.1, g, g * 0.92, 1.2, 0.30 + this.fr() * 0.2, 0.85 + this.fr() * 0.25);
+      if (j >= 0) this.P.vrot[j] = (dx * crx + dz * crz >= 0 ? -1 : 1) * (0.7 + this.fr() * 1.1);
+    }
+    // la gerbe et les braises qui retombent
+    for (let i = 0; i < 70; i++) {
+      const an = this.fr() * 6.283, el = this.fr() * 1.4, sp = 7 + this.fr() * 16;
+      this.etinc(x + Math.cos(an) * 0.8, y + 0.5, z + Math.sin(an) * 0.8, Math.cos(an) * Math.cos(el) * sp, Math.sin(el) * sp, Math.sin(an) * Math.cos(el) * sp);
+    }
+    for (let i = 0; i < 24; i++) {
+      const an = this.fr() * 6.283, sp = 2 + this.fr() * 7, hot = 0.6 + this.fr() * 0.4;
+      this.fx(0, 3, x + Math.cos(an), y + 1 + this.fr(), z + Math.sin(an), Math.cos(an) * sp, 4 + this.fr() * 7, Math.sin(an) * sp, 1.6 + this.fr() * 2.2, 0.012 + this.fr() * 0.014, 15 * hot, 5 * hot * hot, 0.7 * hot);
+    }
+    this.glassBurst(x, y + 0.6, z, bvx, bvz, 90, 10);
+    this.ecailles(X, x, y + 0.5, z, bvx, bvz, 30, 9);
+    // les débris : des morceaux en flammes qui montent haut et retombent en brûlant, des tôles noircies
+    for (let i = 0; i < 18; i++) {
+      const an = this.fr() * 6.283, sp = 3 + this.fr() * 9, enFeu = i < 10, plat = this.fr() < 0.75;
+      const j = this.piece(0, X.s + Math.cos(an) * 1.2, X.d + Math.sin(an) * 0.9, y + 0.6 + this.fr() * 0.5, X.vs * 0.3 + Math.cos(an) * sp, 4.5 + this.fr() * 8, X.vd * 0.3 + Math.sin(an) * sp,
+        plat ? 0.06 + this.fr() * 0.15 : 0.03 + this.fr() * 0.05, plat ? 0.005 + this.fr() * 0.007 : 0.025 + this.fr() * 0.03, plat ? 0.05 + this.fr() * 0.11 : 0.03 + this.fr() * 0.05, 0, 0, 0, 4, 18 + this.fr() * 8);
+      if (j >= 0 && enFeu) D.feu[j] = 1.6 + this.fr() * 3.6;
+    }
+    // la brûlure sur la chaussée
+    { const r = 3.0 + this.fr() * 0.8, an = this.fr() * 6.283; this.addSkid(x - Math.cos(an) * r, z - Math.sin(an) * r, x + Math.cos(an) * r, z + Math.sin(an) * r, r * 2, 0.88, 3); }
+    const pres = clamp(1.25 - dist / 70, 0.15, 1);
+    this.shakeReq = Math.max(this.shakeReq, 0.45 * pres);
+    this.noise('explosion', pres);
+    // pendant une séquence de crash : l'explosion se regarde au ralenti, et l'accident n'est pas fini
+    if (this.playerDyn && !this.fadePhase && dist < 70) {
+      this.tChoc = this.tReal;
+      if (this.cam.on) {
+        this.slowTarget = 0.16; this.slowHold = Math.max(this.slowHold, 2.3);
+        // le plan qui regardait l'épave reste sur elle le temps de l'explosion
+        const T = this.cam.temoin;
+        if (T && (T.A === X || T.B === X)) T.t = Math.min(T.t, 0.3);
+      }
+    }
+  }
+  // Le souffle d'une explosion, dans un rayon R : il pousse les épaves (et la voiture du joueur si elle en est une), réveille les voitures garées
+  // ou arrêtées toutes proches, envoie valser les passants (registre burlesque : des pantins) et casse le mobilier léger.
+  souffle(X, R) {
+    const pb = this.pb, w = this.world;
+    const pousse = (b) => {
+      const ds = b.s - X.s, dd = b.d - X.d, l = Math.hypot(ds, dd);
+      if (l > R || b === X) return;
+      const k = 1 - l / R, f = k * k * 9.5 * Math.min(1.2, 1450 / b.m), us = l > 0.3 ? ds / l : 1, ud = l > 0.3 ? dd / l : 0;
+      b.sleep = false; b.still = 0; b.gele = false; b.nDes = 0;
+      b.vs += us * f; b.vd += ud * f; b.vy = Math.min(4.5, Math.max(b.vy, 0) + f * 0.28);
+      b.w[1] += (this.fr() - 0.5) * f * 0.35; b.w[2] += (this.fr() - 0.5) * f * 0.25;
+      if (k > 0.3) { b.dm.any = true; b.dm.glass = Math.max(b.dm.glass, k > 0.55 ? 2 : 1); }
+      // une voisine déjà en feu saute à son tour, une fois sur deux ; une voisine très abîmée prend feu
+      if (b !== pb && !b.explose && k > 0.45 && this.boum !== '0') {
+        if (b.feuDur > 0 && b.meche === 0 && this.fr() < 0.5) b.meche = 0.5 + this.fr() * 0.7;
+        else if (!(b.feuDur > 0 || b.feuT > 0) && (b.dm.front > 0.3 || b.dm.rear > 0.2) && this.fr() < 0.5) { b.feuZ = b.dm.front > 0.3 ? 1 : -1; b.feuT = 0.2 + this.fr() * 0.8; }
+      }
+    };
+    for (const b of this.bodies) pousse(b);
+    if (this.playerDyn && X !== pb) pousse(pb);
+    let n = 0;
+    for (const c of w.traffic) { if (c.body || n >= 3 || Math.hypot(c.s - X.s, c.d - X.d) > 7) continue; const b = this.bodyOf(c); b.age = 0.3; pousse(b); n++; }
+    for (const c of w.cross) { if (c.body || n >= 3 || Math.hypot(c.s - X.s, c.d - X.d) > 7) continue; const b = this.bodyOfCross(c); b.age = 0.3; pousse(b); n++; }
+    n = 0;
+    for (const k of this.parked()) { if (n >= 2 || Math.hypot(k.s - X.s, k.d - X.d) > 6 || this.parkedGone.has(Math.round((k.s - 3.3) / 6.6))) continue; pousse(this.bodyOfParked(k)); n++; }
+    const cs = w.casse;
+    if (!cs) return;
+    if (w.pietonsProches && cs.renverser) {
+      const L = w.pietonsProches(cs.time || 0, this._pp || (this._pp = []));
+      for (let i = L.length - 1; i >= 0; i--) {
+        const e = L[i], ds = e.sn - X.s, dd = e.d - X.d, l = Math.hypot(ds, dd);
+        if (l > 11) continue;
+        const v = 4 + 9 * (1 - l / 11);
+        cs.renverser(e, ds / (l || 1) * v, dd / (l || 1) * v, this.fr() - 0.5, false);
+      }
+    }
+    if (cs.liste && cs.casser) for (const o of cs.liste) {
+      if (o.parti || o.T.mur || o.T.accroche || o.T.m > 500) continue;
+      const ds = o.cs - X.s, dd = o.cd - X.d, l0 = Math.hypot(ds, dd), l = Math.max(0, l0 - Math.max(o.hs, o.hd)), v = 16 * (1 - l / 8.5);
+      if (l > 8.5 || v < Math.max(o.T.vMin, 3) + 2) continue;
+      cs.casser(o, ds / (l0 || 1) * v, dd / (l0 || 1) * v, X.s, X.d);
+    }
+  }
+
+  // Dessin de toutes les particules et des lueurs, en cinq groupes : opaques (verre, écailles, gouttes), lueurs portées sur le décor, ondes au sol,
+  // fumées et flammes (triées de la plus lointaine à la plus proche, recouvrement borné), étincelles et éclairs.
+  drawFx(setCommon, ox, oz) {
+    const gl = this.gl, P = this.P, B = this.fxBuf, cam = this.camRef, nL = this.lum.length + this.nLumFeu;
+    if (!P.n && !nL) return;
+    const idx = this._idx || (this._idx = new Uint16Array(MAXP)), key = this._key || (this._key = new Float32Array(MAXP)), cnt = this._cnt || (this._cnt = [0, 0, 0, 0, 0]);
+    cnt[0] = cnt[1] = cnt[2] = cnt[3] = cnt[4] = 0;
+    const cpx = cam ? cam.pos[0] + ox : 0, cpy = cam ? cam.pos[1] : 0, cpz = cam ? cam.pos[2] + oz : 0, fx = cam ? cam.f[0] : 0, fy = cam ? cam.f[1] : 0, fz = cam ? cam.f[2] : 1;
+    const tanA = cam ? 4 * cam.tanX * cam.tanY : 1;
+    // >>> CAMÉRAS pendant un plan de crash la fumée est plus légère, et s'efface de plus loin devant l'objectif : on voit la tôle à travers
+    let fumA = this.cam.on ? 0.66 : 1, fum0 = this.cam.on ? 2.0 : 1.2, fum1 = this.cam.on ? 7.5 : 5.5;
+    // <<< CAMÉRAS
+    // (en plan serré, la fumée qui est à la hauteur du sujet ou derrière lui reste pleine : seule celle qui passe devant l'objectif s'efface)
+    let sx = 0, sy = 0, sz = 0, suj = false;                  // le sujet du plan, repère du monde
+    if (this.cam.on) {
+      const C = this.cam, ds = Math.hypot(C.ps - C.fs, C.pd - C.fd, C.py - C.fy), w = this.toWorld(C.fs, C.fd, this._w);
+      if (ds > 1 && ds < 9.4) { fum1 = Math.max(2.4, ds * 0.8); fum0 = Math.min(2.0, fum1 * 0.45); }
+      sx = w.x; sy = C.fy; sz = w.z; suj = true;
+    }
+    const vis = this._vis || (this._vis = new Float32Array(MAXP));
+    let nS = 0, couv = 0, couvN = 0, eclair = false;
+    for (let i = 0; i < P.n; i++) {
+      const k = P.kind[i], g = GRP[k];
+      if (k === 6) eclair = true;
+      if (g !== 3) { cnt[g]++; continue; }
+      const dx = P.x[i] - cpx, dy = P.y[i] - cpy, dz = P.z[i] - cpz, dep = dx * fx + dy * fy + dz * fz, r = P.size[i];
+      if (dep < -r) continue;                                   // derrière la caméra
+      if (k === 3) {
+        // la place que la bouffée prend à l'image ; trop près de l'objectif elle est invisible, on ne la dessine pas
+        const dist = Math.hypot(dx, dy, dz), v = (dist - fum0) / (fum1 - fum0);
+        if (v < 0.04) continue;
+        const c = Math.min(1, 2.4 * r * r / (Math.max(dep, 0.5) * Math.max(dep, 0.5) * tanA));
+        if (P.typ[i] === 3) couvN += c; else couv += c;
+        // ce qu'on garde en premier quand il y en a trop : la fumée du sujet du plan, puis les bouffées les plus nettes (loin de l'objectif),
+        // puis au hasard de leur graine
+        vis[i] = 0.25 * Math.min(1, v) + 0.40 * P.seed[i] + (suj ? 0.35 * clamp(1.5 - Math.hypot(P.x[i] - sx, P.y[i] - sy, P.z[i] - sz) / 6, 0, 1) : 0.2) + (P.heat[i] > 0.12 ? 0.6 : 0);
+      }
+      key[i] = dep; idx[nS++] = i;
+    }
+    if (nS > 1 && cam) idx.subarray(0, nS).sort((a, b) => key[b] - key[a]);
+    // trop de fumée à l'image : chaque bouffée a son seuil, les premières à s'effacer sont toujours les mêmes (pas de clignotement)
+    // (la fumée noire et les boules de feu passent d'abord ; la poussière, la gomme et la vapeur se partagent ce qui reste)
+    const gardeN = couvN > COUV_MAX ? COUV_MAX / couvN : 1, reste = Math.max(COUV_MAX - couvN, COUV_MAX * 0.25), garde = couv > reste ? reste / couv : 1;
+    this.couv = couv + couvN;
+    const stk = 0.030 * (0.22 + 0.78 * this.ts);                  // filmées au ralenti, les étincelles filent moins : des traits courts à tête vive
+    const pose = (o, i, kq) => {
+      const k = P.kind[i], lf = P.life[i] / P.max[i];
+      B[o] = P.x[i] - ox; B[o + 1] = P.y[i]; B[o + 2] = P.z[i] - oz; B[o + 3] = P.size[i];
+      B[o + 4] = P.r[i]; B[o + 5] = P.g[i]; B[o + 6] = P.b[i];
+      B[o + 7] = k === 3 ? P.a[i] * Math.min(1, lf * 2.2) * Math.min(1, (1 - lf) * (P.typ[i] === 3 && P.heat[i] < 0.5 ? 4.5 : 9) + 0.15) * kq : k === 0 ? Math.min(1, lf * 3) : k === 6 ? P.a[i] * lf : k === 7 ? P.a[i] * lf * lf * Math.min(1, (1 - lf) * 8) : P.a[i];
+      if (k === 0 || k === 5) { const f = k === 0 ? (P.typ[i] === 3 ? 0.012 : stk) : 0.010; B[o + 8] = P.vx[i] * f; B[o + 9] = P.vy[i] * f; B[o + 10] = P.vz[i] * f; }
+      else if (k === 4) { const h = 0.70 + 0.55 * (1 - lf); B[o + 8] = P.r[i] * h; B[o + 9] = P.g[i] * h; B[o + 10] = P.b[i] * h; }
+      else { B[o + 8] = P.rot[i]; B[o + 9] = P.hits[i] > 200 ? Math.min(1, P.life[i]) : 1; B[o + 10] = 0; }
+      B[o + 11] = k;
+      B[o + 12] = P.seed[i]; B[o + 13] = 1 - lf; B[o + 14] = P.typ[i];
+      B[o + 15] = k === 3 || k === 4 ? P.heat[i] : P.hits[i] > 200 ? 1 : 0;
+    };
+    const groupe = (g) => { let n = 0; for (let i = 0; i < P.n; i++) if (GRP[P.kind[i]] === g) pose(n++ * PSTR, i, 1); return n; };
+    const envoie = (n) => { gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, n * PSTR), gl.DYNAMIC_DRAW); gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, n); };
+    setCommon(this.pFx);
+    gl.bindVertexArray(this.fxVao.va); gl.bindBuffer(gl.ARRAY_BUFFER, this.fxVao.ib);
+    this.pFx.set('uFum', fumA, fum0, fum1);
+    this.pFx.set('uSoft', 1, 1, 0);
+    if (cnt[0]) { const n = groupe(0); gl.disable(gl.BLEND); gl.depthMask(true); envoie(n); }
+    // la profondeur de la scène : la fumée s'y fond, les lueurs y retrouvent ce qu'elles éclairent
+    let soft = null;
+    if (nS || nL || eclair) {
+      soft = this.depthCopy();
+      if (soft) { gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, soft.tex); this.pFx.set('uDepth', 7); this.pFx.set('uSoft', 1 / soft.w, 1 / soft.h, 1); }
+    }
+    gl.enable(gl.BLEND); gl.depthMask(false);
+    if (nL && soft && cam) {
+      // les lueurs, quatre au plus, en une seule passe plein écran découpée au rectangle qu'elles couvrent à l'image
+      // (sans test de profondeur : c'est la profondeur copiée qui dit où est la scène)
+      const U = this._lu || (this._lu = new Float32Array(16)), C = this._lc || (this._lc = new Float32Array(16));
+      C.fill(0);
+      let n = 0, x0 = 1, y0 = 1, x1 = -1, y1 = -1;
+      const une = (x, y, z, r, cr, cg, cb) => {
+        if (n >= 4) return;
+        const dx = x - cpx, dy = y - cpy, dz = z - cpz, dep = dx * fx + dy * fy + dz * fz;
+        if (dep < -r) return;
+        const o = n++ * 4;
+        U[o] = x - ox; U[o + 1] = y; U[o + 2] = z - oz; U[o + 3] = r; C[o] = cr; C[o + 1] = cg; C[o + 2] = cb; C[o + 3] = 1;
+        if (dep - r < 0.5) { x0 = y0 = -1; x1 = y1 = 1; return; }                // la caméra est dans la sphère éclairée : tout l'écran
+        const px = (dx * cam.r[0] + dy * cam.r[1] + dz * cam.r[2]) / (dep * cam.tanX), py = (dx * cam.u[0] + dy * cam.u[1] + dz * cam.u[2]) / (dep * cam.tanY);
+        const k = r / (dep - r) * 1.05, rx = k / cam.tanX, ry = k / cam.tanY;
+        x0 = Math.min(x0, px - rx); x1 = Math.max(x1, px + rx); y0 = Math.min(y0, py - ry); y1 = Math.max(y1, py + ry);
+      };
+      for (let i = this.lum.length - 1; i >= 0; i--) { const L = this.lum[i], q = 1 - L.t / L.dur, k = q * q; une(L.x, L.y, L.z, L.r, L.cr * k, L.cg * k, L.cb * k); }
+      for (let i = 0; i < this.nLumFeu; i++) { const L = this.lumFeu[i]; une(L.x, L.y, L.z, L.r, L.cr, L.cg, L.cb); }
+      x0 = Math.max(x0, -1); y0 = Math.max(y0, -1); x1 = Math.min(x1, 1); y1 = Math.min(y1, 1);
+      if (n && x1 > x0 && y1 > y0) {
+        const sx = Math.floor((x0 * 0.5 + 0.5) * soft.w), sy = Math.floor((y0 * 0.5 + 0.5) * soft.h);
+        this.pFx.set('uLum', U); this.pFx.set('uLumC', C);
+        B.fill(0, 0, PSTR); B[11] = 8;
+        gl.enable(gl.SCISSOR_TEST); gl.scissor(sx, sy, Math.ceil((x1 * 0.5 + 0.5) * soft.w) - sx, Math.ceil((y1 * 0.5 + 0.5) * soft.h) - sy);
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE, gl.ZERO, gl.ONE); gl.disable(gl.DEPTH_TEST);
+        envoie(1);
+        gl.enable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
+      }
+    }
+    if (cnt[2]) {
+      const n = groupe(2);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -2);
+      envoie(n);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
+    if (nS) {
+      let n = 0;
+      for (let q = 0; q < nS; q++) {
+        const i = idx[q], gq = P.typ[i] === 3 ? gardeN : garde, kq = P.kind[i] === 3 && gq < 1 ? clamp((gq - 1 + vis[i]) / 0.12 + 0.5, 0, 1) : 1;
+        if (kq > 0) pose(n++ * PSTR, i, kq);
+      }
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+      if (n) envoie(n);
+    }
+    if (cnt[4]) { const n = groupe(4); gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE); envoie(n); }
+    if (soft) { gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0); }
+  }
+  // <<< EFFETS
+
   // ---------- par image ----------
   frame(dtReal, dt, cam) {
     const w = this.world, p = w.p, pb = this.pb;
@@ -1445,23 +2120,35 @@ export class Crash {
         b.smoke -= dt; b.eSm += dt * 14;
         if (b.eSm >= 1) {
           b.eSm -= 1;
-          const g = 0.09 + this.rnd() * 0.10;
-          this.emit(3, a.x, y, a.z, v.vx * 0.5 + (this.rnd() - 0.5) * 0.6, 1.0 + this.rnd(), v.vz * 0.5 + (this.rnd() - 0.5) * 0.6, 1.8 + this.rnd() * 1.6, 0.28 + this.rnd() * 0.2, g, g, g, 0.32, this.rnd() * 6, this.rnd() - 0.5, 1.5);
+          // >>> EFFETS moteur touché : une fumée grise et grasse, qui roule en montant (les flammes, s'il y en a, font la leur : voir brule())
+          const g = 0.07 + this.fr() * 0.07;
+          if (!(b.feu > 0.15)) this.fum(3, 2, a.x + (this.fr() - 0.5) * 0.5, y, a.z + (this.fr() - 0.5) * 0.5, v.vx * 0.5 + (this.fr() - 0.5) * 0.6, 1.0 + this.fr(), v.vz * 0.5 + (this.fr() - 0.5) * 0.6,
+            1.9 + this.fr() * 1.5, 0.24 + this.fr() * 0.16, g * 1.1, g, g * 0.95, 0.50, 0.55 + this.fr() * 0.35);
+          // <<< EFFETS
         }
       }
       if (dm.steam > 0) {
         dm.steam -= dt; b.eSt += dt * (this.cam.on ? 15 : 26) * Math.min(1, dm.steam / 3);      // CAMÉRAS : vapeur moins fournie pendant un plan de crash
+        // >>> EFFETS plus de vapeur une fois le moteur en feu
+        if (b.feu > 0.3) { dm.steam = 0; b.eSt = 0; }
+        // <<< EFFETS
         steam = Math.max(steam, Math.min(1, dm.steam / 3));
         while (b.eSt >= 1) {
           b.eSt -= 1;
-          const g = 0.86 + this.rnd() * 0.10, an = this.rnd() * 6.283;
-          this.emit(3, a.x + (this.rnd() - 0.5) * 0.7, y, a.z + (this.rnd() - 0.5) * 0.7, v.vx * 0.6 + Math.cos(an) * 0.8, 1.4 + this.rnd() * 1.4, v.vz * 0.6 + Math.sin(an) * 0.8, 0.9 + this.rnd() * 0.9, 0.14 + this.rnd() * 0.12, g, g, g * 1.02, 0.22, this.rnd() * 6, this.rnd() - 0.5, 3.4);
+          // >>> EFFETS radiateur crevé : des jets de vapeur blanche, sous pression, qui filent et s'effilochent
+          const g = 0.88 + this.fr() * 0.10, an = this.fr() * 6.283, jet = this.fr() < 0.3 ? 2.4 : 1;
+          this.fum(1, 1, a.x + (this.fr() - 0.5) * 0.7, y, a.z + (this.fr() - 0.5) * 0.7, v.vx * 0.6 + Math.cos(an) * 0.9 * jet, (1.6 + this.fr() * 1.6) * jet, v.vz * 0.6 + Math.sin(an) * 0.9 * jet,
+            0.7 + this.fr() * 0.7, 0.10 + this.fr() * 0.10, g, g, g * 1.02, 0.34, 1.5 + this.fr() * 0.8);
+          // <<< EFFETS
         }
       }
     };
     for (const b of this.bodies) fumee(b);
     fumee(pb);
     this.steamLvl = steam;
+    // >>> EFFETS incendies, mèches, explosions, lueurs
+    this.feux(dt);
+    // <<< EFFETS
     this.sounds(dtReal);
     // mesure : rien ne doit se dessiner sous la route
     if (this.on) { for (const b of this.bodies) if (!b.sleep && lowest(b, w) < -0.30) this.stats.sousLeSol++; if (this.playerDyn && lowest(pb, w) < -0.30) this.stats.sousLeSol++; }
@@ -1605,6 +2292,9 @@ export class Crash {
     Object.assign(pb, { s, d, y: HC, vs: 9, vd: 0, vy: 0, sleep: false, still: 0, air: false, wasAir: false, vyMin: 0, smoke: 0, crF: 0, crR: 0, dig: 0, free: false, flipped: false, dm: mkDamage() });
     setUpright(pb, 0);
     pb.wPrev.fill(NaN); pb.lkX = NaN; pb.wOff.fill(0); pb.hors = false;
+    // >>> EFFETS
+    this.eteint(pb);
+    // <<< EFFETS
     this.tDyn = 0; this.calm = 0; this.stopT = 0; this.redresse = false; this.hs = false; this.grosVu = false;
     this.nGros = 0;      // CAMÉRAS
     pb.gele = false; pb.nDes = 0;      // CARAMBOLAGE
@@ -1666,6 +2356,9 @@ export class Crash {
     // feux de détresse : une épave qui n'est pas celle du joueur clignote une fois arrêtée ou presque
     const haz = X !== this.pb && X.kind !== 'garee' && X.age > 1.0 && X.upY > 0.3 ? (Math.floor(this.tSim * 2.6 + X.id * 0.37) % 2 ? 1 : 0.02) : 0;
     o.flags2[0] = haz; o.flags2[1] = dm.hangF; o.flags2[2] = dm.hangR; o.flags2[3] = 0;
+    // >>> EFFETS une voiture en feu ou calcinée n'a plus de feux de détresse
+    if (X.feu > 0.25 || X.explose) o.flags2[0] = 0;
+    // <<< EFFETS
     const P = dm.parts;
     if (!o.parts) { o.parts = new Float32Array(4); o.parts2 = new Float32Array(4); o.roues = new Float32Array(4); }
     o.parts[0] = P.hood; o.parts[1] = P.trunk; o.parts[2] = P.doors[0]; o.parts[3] = P.doors[1];
@@ -1694,6 +2387,15 @@ export class Crash {
     prog.set('uParts', o.parts[0], o.parts[1], o.parts[2], o.parts[3]);
     prog.set('uParts2', o.parts2[0], o.parts2[1], o.parts2[2], o.parts2[3]);
     prog.set('uWheelOff', o.roues[0], o.roues[1], o.roues[2], o.roues[3]);
+    // >>> EFFETS épave brûlée : sa peinture noircit. Les nuanceurs des voitures n'ont pas d'entrée « suie » : on passe par leurs couleurs, posées
+    // par main.js juste avant cet appel (uPaint, uPaint2, uStripes).
+    if (X.suie > 0.01 && c.paint) {
+      const k = Math.min(1, X.suie), q = 1 - k, p1 = c.paint, p2 = c.paint2 || c.paint;
+      prog.set('uPaint', p1[0] * q + 0.011 * k, p1[1] * q + 0.010 * k, p1[2] * q + 0.009 * k);
+      prog.set('uPaint2', p2[0] * q + 0.011 * k, p2[1] * q + 0.010 * k, p2[2] * q + 0.009 * k);
+      prog.set('uStripes', (c.stripes || 0) * q);
+    }
+    // <<< EFFETS
   }
 
   // ---------- rendu des effets ----------
@@ -1715,7 +2417,9 @@ export class Crash {
       gl.bindVertexArray(null);
       return { va, ib };
     };
-    this.fxVao = mk(PSTR, 3);
+    // >>> EFFETS (quatre attributs par particule)
+    this.fxVao = mk(PSTR, 4);
+    // <<< EFFETS
     this.skVao = mk(8, 2);
     // cube : 6 faces, position et normale
     const cv = [];
@@ -1810,13 +2514,19 @@ export class Crash {
       for (let pass = 0; pass < 2; pass++) {
         let n = 0;
         for (let i = 0; i < D.n; i++) {
-          if ((D.kind[i] === 1) !== (pass === 1) || (D.hero[i] && this.piecesJoueurAilleurs)) continue;
+          // >>> EFFETS (un enjoliveur se dessine avec le cylindre des roues)
+          if ((D.kind[i] === 1 || D.sub[i] === 2) !== (pass === 1) || (D.hero[i] && this.piecesJoueurAilleurs)) continue;
+          // <<< EFFETS
           const o = n++ * DSTR, a = this.toWorld(D.s[i], D.d[i], this._b), c1 = Math.cos(a.th * 0.5), s1 = Math.sin(a.th * 0.5);
           const qw = D.q[i * 4], qx = D.q[i * 4 + 1], qy = D.q[i * 4 + 2], qz = D.q[i * 4 + 3];
           B[o] = a.x - ox; B[o + 1] = D.y[i]; B[o + 2] = a.z - oz; B[o + 3] = D.h[i * 3];
           B[o + 4] = c1 * qx + s1 * qz; B[o + 5] = c1 * qy + s1 * qw; B[o + 6] = c1 * qz - s1 * qx; B[o + 7] = c1 * qw - s1 * qy;
           B[o + 8] = D.col[i * 4]; B[o + 9] = D.col[i * 4 + 1]; B[o + 10] = D.col[i * 4 + 2]; B[o + 11] = D.col[i * 4 + 3];
           B[o + 12] = D.h[i * 3 + 1]; B[o + 13] = D.h[i * 3 + 2]; B[o + 14] = D.kind[i]; B[o + 15] = 0;
+          // >>> EFFETS sorte fine ; une pièce calcinée rougeoie tant qu'elle brûle
+          B[o + 15] = D.sub[i];
+          if (D.col[i * 4 + 3] > 3.5) B[o + 8] = Math.min(1, D.feu[i] / 1.2);
+          // <<< EFFETS
         }
         if (!n) continue;
         if (!pret) { setCommon(this.pDb); pret = true; }
@@ -1826,40 +2536,9 @@ export class Crash {
         gl.drawArraysInstanced(gl.TRIANGLES, 0, pass ? this.whN : 36, n);
       }
     }
-    if (P.n) {
-      const B = this.fxBuf;
-      let soft = null, bound = false;
-      // trois groupes : verre (opaque), fumée, étincelles
-      for (let grp = 0; grp < 3; grp++) {
-        let n = 0;
-        for (let i = 0; i < P.n; i++) {
-          const k = P.kind[i];
-          if ((grp === 0 && k !== 1) || (grp === 1 && k !== 3) || (grp === 2 && k !== 0)) continue;
-          const o = n++ * PSTR, lf = P.life[i] / P.max[i];
-          B[o] = P.x[i] - ox; B[o + 1] = P.y[i]; B[o + 2] = P.z[i] - oz; B[o + 3] = P.size[i];
-          B[o + 4] = P.r[i]; B[o + 5] = P.g[i]; B[o + 6] = P.b[i];
-          B[o + 7] = k === 3 ? P.a[i] * Math.min(1, lf * 2.2) * Math.min(1, (1 - lf) * 9 + 0.15) : k === 0 ? Math.min(1, lf * 3) : P.a[i];
-          if (k === 0) { B[o + 8] = P.vx[i] * 0.030; B[o + 9] = P.vy[i] * 0.030; B[o + 10] = P.vz[i] * 0.030; } else { B[o + 8] = P.rot[i]; B[o + 9] = P.hits[i] > 200 ? Math.min(1, P.life[i]) : 1; B[o + 10] = 0; }
-          B[o + 11] = k;
-        }
-        if (!n) continue;
-        if (grp === 1 && !soft) soft = this.depthCopy();
-        if (!bound) { setCommon(this.pFx); gl.bindVertexArray(this.fxVao.va); gl.bindBuffer(gl.ARRAY_BUFFER, this.fxVao.ib); bound = true; }
-        // >>> CAMÉRAS pendant un plan de crash la fumée est plus légère, et s'efface de plus loin devant l'objectif : on voit la tôle à travers
-        if (grp === 1) this.pFx.set('uFum', this.cam.on ? 0.66 : 1, this.cam.on ? 2.0 : 1.2, this.cam.on ? 7.5 : 5.5);
-        // <<< CAMÉRAS
-        if (grp === 1 && soft) {
-          gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, soft.tex);
-          this.pFx.set('uDepth', 7); this.pFx.set('uSoft', 1 / soft.w, 1 / soft.h, 1);
-        } else this.pFx.set('uSoft', 1, 1, 0);
-        if (grp === 0) { gl.disable(gl.BLEND); gl.depthMask(true); }
-        else if (grp === 1) { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.depthMask(false); }
-        else { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE); gl.depthMask(false); }
-        gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, n * PSTR), gl.DYNAMIC_DRAW);
-        gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, n);
-      }
-      if (soft) { gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0); }
-    }
+    // >>> EFFETS toutes les particules et les lueurs (voir drawFx())
+    this.drawFx(setCommon, ox, oz);
+    // <<< EFFETS
     gl.disable(gl.BLEND); gl.depthMask(true); gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(null);
   }
@@ -1880,6 +2559,9 @@ export class Crash {
     const k = Math.exp(-dt * 7);
     if (this.sound && this.sound.event) {                                           // SONS : les boucles enregistrées suivent ces niveaux
       this.sound.grind = this.scrapeLvl; this.sound.skid = this.skidLvl; this.sound.steam = this.steamLvl;
+      // >>> EFFETS la boucle de feu suit l'incendie le plus proche
+      this.sound.fire = this.feuLvl;
+      // <<< EFFETS
       this.scrapeLvl *= k; this.skidLvl *= k;
       return;
     }

@@ -1,6 +1,9 @@
 // Voiture du joueur en vrai maillage (construit en code dans Blender, pièce par pièce). Le rendu reste le nôtre :
 // une matière par numéro, reflets pris dans le cube d'environnement, bandes calculées, vitres en transparence.
 import { HEAD, COMMON } from './sh_common.js';
+// >>> DÉTAIL outils d'habillage partagés avec les voitures tracées au rayon : dessous de caisse en relief, verre brisé
+import { DETAIL_GLSL } from './sh_car.js';
+// <<< DÉTAIL
 
 // Numéros de matière, dans l'ordre de carmesh.js :
 // 0 paint, 1 chrome, 2 glass, 3 rubber, 4 black, 5 lens_red, 6 lens_clear, 7 lens_amber, 8 reflector, 9 leather,
@@ -141,6 +144,10 @@ uniform highp sampler2DShadow uShadow;   // la voiture vue du soleil, dans son p
 uniform mat4 uShadowMat;
 uniform float uShadowOn;
 out vec4 o;
+// >>> DÉTAIL
+uniform vec4 uDmgA;       // premier enfoncement : sert seulement à varier le dessin du verre brisé d'un accident à l'autre
+${DETAIL_GLSL}
+// <<< DÉTAIL
 
 // Ombre que la voiture porte sur elle-même : le pavillon sur le coffre, le becquet, les rétroviseurs, l'habitacle.
 float ombrePropre(vec3 p, vec3 n){
@@ -168,6 +175,9 @@ vec3 doux(vec3 e, float k){ return e / (1.0 + k * max(e.r, max(e.g, e.b))); }
 
 void main(){
   vec3 p = vLocal;
+  // >>> DÉTAIL taille d'un pixel sur la surface, pour l'anticrénelage des motifs
+  { vec3 fw = fwidth(vLocal); gPx = 0.5 * (fw.x + fw.y + fw.z) + 1e-5; }
+  // <<< DÉTAIL
   float m = floor(mod(vMg.x, 32.0) + 0.5);
   float ao = vMg.y;
   vec3 n = normalize(vNrm);
@@ -187,7 +197,10 @@ void main(){
   vec2 sunL = sunLocal(uCarRoad.z);
   float tEl = sunTanEl();
   float vis = 1.0 - palmShadow(vec2(uCarRoad.x + p.z, uCarRoad.y + p.x), p.y, sunL, tEl);
-  vis *= uShadowOn > 0.5 ? ombrePropre(p, n) * smoothstep(0.02, 0.22, ao) : smoothstep(0.10, 0.50, ao);   // ombre propre ; sans elle, le soleil n'entre pas dans les creux
+  // >>> DÉTAIL même calcul, mais les deux ombres sont gardées à part : le dessous de caisse s'en sert sans l'occlusion cuite (elle le noircit)
+  float visD = vis * (uShadowOn > 0.5 ? ombrePropre(p, n) : 1.0);
+  vis = uShadowOn > 0.5 ? visD * smoothstep(0.02, 0.22, ao) : vis * smoothstep(0.10, 0.50, ao);   // ombre propre ; sans elle, le soleil n'entre pas dans les creux
+  // <<< DÉTAIL
   float ndl = max(dot(nW, uSunDir), 0.0);
   float rs = max(dot(R, uSunDir), 0.0);
   float sunSpec = pow(rs, 900.0) * 55.0 + pow(rs, 60.0) * 1.1;
@@ -239,18 +252,14 @@ void main(){
     if (m < 2.5 && uDmgOn > 0.5 && uCrashC.y > 1.5 && abs(n.x) > 0.55) { col = vec3(0.0); alpha = 1.0; }      // vitres latérales tombées
     else if (m < 2.5 && uDmgOn > 0.5 && uCrashC.y > 0.5) {
       // vitre étoilée
-      vec2 gp = vec2(p.x + p.y * 0.6, p.z + p.y * 0.8) * 21.0;
-      vec2 gi = floor(gp), gf = fract(gp);
-      float d1 = 9.0, d2 = 9.0;
-      for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-        vec2 oo = vec2(float(i), float(j));
-        vec2 rr = oo + hash32(gi + oo).xy - gf;
-        float dd = dot(rr, rr);
-        if (dd < d1) { d2 = d1; d1 = dd; } else if (dd < d2) d2 = dd;
-      }
-      float crack = clamp((1.0 - smoothstep(0.0, 0.085, sqrt(d2) - sqrt(d1))) * 0.90 + 0.16 + 0.22 * vnoise(gp * 0.21), 0.0, 1.0);
-      col = mix(col, vec3(0.80, 0.86, 0.84) * (ambient(nW) + SUN_E * (0.25 + ndl * vis)) * 0.60, crack);
-      alpha *= 1.0 - crack;
+      // >>> DÉTAIL (remplace le pavage régulier) une toile de fêlures autour d'un point de choc, du verre pilé, un trou par où l'on voit vraiment à travers
+      bool lat = abs(n.x) > 0.55;
+      vec2 uv = lat ? vec2(p.z - (p.z > -0.30 ? 0.15 : -0.75), p.y - 1.06) : (p.z > 0.0 ? vec2(p.x, (p.y - 1.06) * 1.9) : vec2(p.x, p.z + 1.20));
+      float trouV, grV = 0.31 + (lat ? 0.37 + 0.11 * sign(p.x) : (p.z > 0.0 ? 0.0 : 0.71)) + fract(uDmgA.x * 3.1 + uDmgA.z * 1.7);
+      float crack = (lat ? verrePile(uv, grV, trouV) : verreBrise(uv, grV, trouV)) * (1.0 - trouV);
+      col = mix(col, vec3(0.80, 0.86, 0.84) * (ambient(nW) + SUN_E * (0.25 + ndl * vis)) * 0.62 + SUN_E * pow(rs, 14.0) * 0.5 * vis, crack) * (1.0 - trouV);
+      alpha = mix(alpha * (1.0 - crack), 1.0, trouV);
+      // <<< DÉTAIL
     }
   } else if (m < 3.5) {
     // gomme
@@ -286,6 +295,14 @@ void main(){
     col = vec3(0.15, 0.145, 0.14) * (sun + amb) + envAt(R, 3.0) * 0.10 * aoR;
   } else if (m < 13.5) {
     col = vec3(0.010, 0.010, 0.010) * (sun + amb);
+    // >>> DÉTAIL le dessous n'est plus une dalle noire : ligne d'échappement et silencieux, arbre de transmission, pont, longerons, carter,
+    // réservoir, dessinés en relief sur le plancher ; passages de roue en tôle poussiéreuse. Sur le toit ou en plein vol, il est éclairé.
+    if (uRoue.w < 0.5) {
+      if (n.y < -0.5 && p.y < 0.33) col = dessousCaisse(p.xz, uCarRot, V, visD, uPaint);
+      else col = vec3(0.034, 0.031, 0.028) * (0.6 + 0.8 * vnoise(vec2(p.z * 14.0, p.y * 14.0 + p.x * 9.0))) * (SUN_E * ndl * visD + ambient(nW) * mix(0.35, 1.0, ao));
+      col *= mix(0.14, 1.0, max(smoothstep(-0.55, 0.15, nW.y), smoothstep(0.35, 1.30, vWorld.y)));       // sombre seulement tourné vers le sol et près de lui
+    }
+    // <<< DÉTAIL
   } else if (m < 14.5) {
     // bois verni
     float F = 0.05 + 0.95 * pow(1.0 - ndv, 5.0);

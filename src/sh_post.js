@@ -77,6 +77,12 @@ uniform float uExposure;
 uniform float uBloomK;
 uniform float uRays;
 uniform float uTime;
+// >>> PROFONDEUR de champ des plans de crash
+uniform highp sampler2D uDepth;
+uniform vec3 uDof;         // distance de mise au point (m), ouverture (0 : tout est net), rayon maximal du flou (en hauteur d'image)
+float zLin(vec2 uv){ float d = texture(uDepth, uv).r * 2.0 - 1.0; return 20800.0 / (26000.4 - d * 25999.6); }
+float cocDe(float z){ return min(uDof.z, uDof.y * abs(z - uDof.x) / (z * uDof.x)); }
+// <<< PROFONDEUR
 out vec4 o;
 
 vec3 aces(vec3 x){
@@ -100,6 +106,23 @@ void main(){
     }
     col = acc / ws;
   }
+  // >>> PROFONDEUR de champ : comme une longue focale ouverte, le sujet est net, le fond et le premier plan fondent
+  if (uDof.y > 0.0) {
+    float z = zLin(uv), c = cocDe(z);
+    if (c > 0.0011) {
+      vec3 acc = col;
+      float ws = 1.0, a0 = 6.2832 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+      for (int i = 1; i <= 12; i++) {
+        float r = sqrt(float(i) / 12.0) * c, an = float(i) * 2.39996 + a0;
+        vec2 q = uv + vec2(cos(an) / uAspect, sin(an)) * r;
+        float zs = zLin(q);
+        float w = zs >= z - 0.15 ? 1.0 : clamp(cocDe(zs) / max(r, 1e-4), 0.0, 1.0);      // ce qui est devant et net ne bave pas sur le fond
+        acc += dec(texture(uScene, q).rgb) * w; ws += w;
+      }
+      col = acc / ws;
+    }
+  }
+  // <<< PROFONDEUR
   col += dec(texture(uBloom, uv).rgb) * uBloomK;
 
   // rayons du soleil entre les palmiers

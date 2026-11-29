@@ -17,7 +17,7 @@ export class Sound {
   constructor() {
     this.ctx = null; this.muted = false; this.pret = false;
     this.buf = {}; this.voix = {}; this.sacs = {};
-    this.slow = 1; this.slowVu = 1; this.grind = 0; this.skid = 0; this.steam = 0;
+    this.slow = 1; this.slowVu = 1; this.grind = 0; this.skid = 0; this.steam = 0; this.fire = 0;
     this.world = null; this.onSub = null; this.voixOn = true;
     this.rpm = 900; this.charge = 0; this.rapport = 0;
     this.actifs = [];
@@ -124,6 +124,7 @@ export class Sound {
     this.criss = piste('crissement', this.monde);
     this.racle = piste('raclement', this.monde);
     this.vap = piste('vapeur', this.monde);
+    this.feu = piste('feu', this.monde);
   }
 
   // Un bruitage ponctuel. sortie : 'monde' (ralentit et s'étouffe avec le jeu) ou 'film'.
@@ -150,6 +151,8 @@ export class Sound {
     if (!this.pret) return;
     const t = this.ctx.currentTime, r = 0.92 + Math.random() * 0.16;
     const libre = (cle, ecart) => { if (t - (this.tCoup[cle] || -9) < ecart) return false; this.tCoup[cle] = t; return true; };
+    // EXPLOSION : une voiture qui explose (k : force de 0 à 1). Le grondement reste net même au ralenti.
+    if (kind === 'explosion') { if (libre('explosion', 0.5)) { this.play(this.un('explosion', 2), { gain: 0.7 + 0.5 * k, rate: 0.94 + Math.random() * 0.12, pan, sortie: 'film' }); this.play('debris', { gain: 0.5 * k, rate: 0.85, dans: 0.55 }); } return; }
     if (kind === 'frotte') { if (libre('frotte', 0.22)) this.play('choc_leger_2', { gain: 0.35 + 0.4 * k, rate: r, pan }); return; }
     if (kind === 'tonneau') { if (libre('tonneau', 0.18)) this.play(this.un('tonneau', 2), { gain: 0.5 + 0.5 * k, rate: r, pan }); return; }
     if (k >= 0.62) {
@@ -242,6 +245,7 @@ export class Sound {
     if (this.criss) { this.criss.g.gain.setTargetAtTime(glisse, t, 0.06); this.criss.s.playbackRate.setTargetAtTime((0.9 + 0.25 * k) * q, t, 0.1); }
     if (this.racle) { this.racle.g.gain.setTargetAtTime(clamp(this.grind || 0, 0, 1) * 0.8, t, 0.06); this.racle.s.playbackRate.setTargetAtTime(q, t, 0.1); }
     if (this.vap) this.vap.g.gain.setTargetAtTime(clamp(this.steam || 0, 0, 1) * 0.5, t, 0.3);
+    if (this.feu) { this.feu.g.gain.setTargetAtTime(clamp(this.fire || 0, 0, 1) * 0.7, t, 0.25); this.feu.s.playbackRate.setTargetAtTime(q, t, 0.1); }      // FEU : une épave qui brûle (niveau posé par le module de crash)
     // --- les autres voitures qu'on croise ou qu'on double : un souffle qui passe du bon côté
     const W = this.world;
     let frole = false;

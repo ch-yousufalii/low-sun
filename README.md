@@ -11,6 +11,8 @@ A sunset coast road, a '70s coupé, dense traffic, a dashboard that hates you, a
 
 - **Crash mode** (on by default): slow motion, camera cuts, bodywork that crumples where it is hit, wheels, hoods and bumpers that fly off, chained crashes with a multiplier.
 - **Drive anywhere**: sidewalks, the promenade, the beach, the pier, into the sea. Palm trees snap and fall, street furniture, storefronts and walls break. Pedestrians fly like crash-test dummies, slapstick style.
+- **Fire and explosions**: badly hit wrecks catch fire, and the biggest crashes can end in a fireball that blows away everything nearby.
+- **Detailed traffic**: four body styles with their own grilles, lights and wheels, interiors behind the glass, licence plates, modelled undersides.
 - **Pile-ups**: surprised drivers do not always stop in time, so a first hit can turn into a ten-car chain reaction, filmed by a camera that also goes to see what the other cars are doing.
 - **Score**: every run starts from zero, ends with a recap, and feeds a world top 100.
 - **Sound**: sample-based engine and impacts, a funk and disco car radio, and Murphy, the on-board voice, with subtitles.
