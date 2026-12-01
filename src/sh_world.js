@@ -316,8 +316,10 @@ void main(){
     alb = mix(vec3(0.085, 0.082, 0.08), vec3(0.20, 0.185, 0.17), smoothstep(0.35, 0.65, lot));
     alb *= 0.8 + 0.4 * vnoise(vec2(d, s) * 0.8);
   }
-  vec3 asph = vec3(0.040, 0.038, 0.037) * (0.75 + 0.5 * fbm2(vec2(d * 0.3, s * 0.3)));
-  alb = mix(alb, asph, street);
+  if (street > 0.0) {       // l'asphalte de la rue transversale n'existe qu'à 7 m d'un carrefour
+    vec3 asph = vec3(0.040, 0.038, 0.037) * (0.75 + 0.5 * fbm2(vec2(d * 0.3, s * 0.3)));
+    alb = mix(alb, asph, street);
+  }
   float vis = 1.0 - palmShadow(vec2(s, d), max(vPos.y, 0.0), sunL, tEl);
   float visH = 1.0 - heroShadow(vec2(s, d), vPos.y, sunL, tEl);      // CASSE : ombre de la voiture du joueur sur le trottoir
   float ndl = max(dot(Ng, uSunDir), 0.0);

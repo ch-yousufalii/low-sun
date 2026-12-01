@@ -63,14 +63,18 @@ vec3 skyFull(vec3 d){
     vec2 uv = d.xz / (d.y + 0.20) * 0.75 + vec2(uTime * 0.003, 3.7);
     vec2 wv = vec2(fbm2(uv * 0.7), fbm2(uv * 0.7 + 9.0)) - 0.5;
     vec2 q = uv * 1.3 + wv * 1.4;
-    float n = fbm(q) + (fbm(uv * 5.5 + wv * 3.0) - 0.5) * 0.24;
-    float cov = smoothstep(0.47, 0.585, n) * smoothstep(0.0, 0.07, d.y);
-    float dens = smoothstep(0.50, 0.80, n);
-    float nl = fbm(q + normalize(uSunDir.xz) * 0.11);
-    float lit = sat(0.5 + (n - nl) * 5.0);
-    vec3 bright = vec3(1.08, 1.00, 0.93) + vec3(3.0, 2.4, 1.7) * pow(mu, 5.0) + vec3(8.0, 6.4, 4.6) * pow(mu, 30.0);
-    vec3 dark = vec3(0.33, 0.32, 0.37) + vec3(0.8, 0.62, 0.45) * pow(mu, 6.0);
-    c = mix(c, mix(dark, bright, lit * (1.0 - dens * 0.55)), cov * 0.95);
+    float n0 = fbm(q);
+    // ciel dégagé : le détail ajoute au plus 0,12, donc sous 0,35 la couverture (seuil 0,47) est nulle et le reste ne sert à rien
+    if (n0 > 0.35) {
+      float n = n0 + (fbm(uv * 5.5 + wv * 3.0) - 0.5) * 0.24;
+      float cov = smoothstep(0.47, 0.585, n) * smoothstep(0.0, 0.07, d.y);
+      float dens = smoothstep(0.50, 0.80, n);
+      float nl = fbm(q + normalize(uSunDir.xz) * 0.11);
+      float lit = sat(0.5 + (n - nl) * 5.0);
+      vec3 bright = vec3(1.08, 1.00, 0.93) + vec3(3.0, 2.4, 1.7) * pow(mu, 5.0) + vec3(8.0, 6.4, 4.6) * pow(mu, 30.0);
+      vec3 dark = vec3(0.33, 0.32, 0.37) + vec3(0.8, 0.62, 0.45) * pow(mu, 6.0);
+      c = mix(c, mix(dark, bright, lit * (1.0 - dens * 0.55)), cov * 0.95);
+    }
   }
   c += vec3(90.0, 80.0, 62.0) * smoothstep(0.99990, 0.99997, dot(d, uSunDir)) * uSunDisk;
   return c;

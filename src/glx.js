@@ -43,6 +43,22 @@ export class Program {
     if (!u) return this;
     const gl = this.gl;
     const arr = a !== null && typeof a === 'object';
+    // CACHE : une valeur déjà envoyée n'est pas renvoyée. Le décor est dessiné sept fois par image (six faces du cube d'environnement,
+    // puis l'image du jeu) avec les mêmes uniformes ou presque : sans ce filtre, c'est plus d'un millier d'appels GL par image.
+    if (arr) {
+      const n = a.length;
+      let v = u.v;
+      if (!v || v.length !== n) { v = u.v = new Float32Array(n); v[0] = NaN; }
+      let i = 0;
+      while (i < n && v[i] === Math.fround(a[i])) i++;
+      if (i === n) return this;
+      // (comparaison dans la précision d'un Float32Array : ce que le GPU reçoit, c'est exactement ce qui est mémorisé)
+      for (; i < n; i++) v[i] = a[i];
+      u.s = false;
+    } else {
+      if (u.s && u.a === a && u.b === b && u.c === c && u.d === d) return this;
+      u.s = true; u.a = a; u.b = b; u.c = c; u.d = d; u.v = null;
+    }
     switch (u.type) {
       case gl.FLOAT: arr ? gl.uniform1fv(u.loc, a) : gl.uniform1f(u.loc, a); break;
       case gl.FLOAT_VEC2: arr ? gl.uniform2fv(u.loc, a) : gl.uniform2f(u.loc, a, b); break;

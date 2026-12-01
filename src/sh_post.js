@@ -127,15 +127,19 @@ void main(){
 
   // rayons du soleil entre les palmiers
   vec2 toSun = uSunUv.xy - uv;
-  vec3 rays = vec3(0.0);
-  float wr = 0.0;
-  for (int i = 1; i <= 10; i++) {
-    float f = float(i) / 10.0;
-    float w = 1.0 - f * 0.65;
-    rays += min(dec(texture(uBloom, uv + toSun * f * 0.92).rgb), vec3(2.5)) * w;
-    wr += w;
+  // (soleil dans le dos ou pixel trop loin de lui : le facteur est nul, on s'épargne les dix lectures)
+  float rk = uRays * uSunUv.z * smoothstep(1.1, 0.10, length(toSun * vec2(uAspect, 1.0)));
+  if (rk > 0.0) {
+    vec3 rays = vec3(0.0);
+    float wr = 0.0;
+    for (int i = 1; i <= 10; i++) {
+      float f = float(i) / 10.0;
+      float w = 1.0 - f * 0.65;
+      rays += min(dec(textureLod(uBloom, uv + toSun * f * 0.92, 0.0).rgb), vec3(2.5)) * w;
+      wr += w;
+    }
+    col += rays / wr * rk;
   }
-  col += rays / wr * uRays * uSunUv.z * smoothstep(1.1, 0.10, length(toSun * vec2(uAspect, 1.0)));
 
   // voile et reflets d'objectif du soleil
   vec2 sd = (uv - uSunUv.xy) * vec2(uAspect, 1.0);

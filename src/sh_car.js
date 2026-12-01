@@ -225,6 +225,7 @@ vec3 plaqueCouleur(vec2 u, vec3 lum, vec3 env){
 // <<< DÉTAIL
 
 float gMat;
+vec2 gBraq = vec2(1.0, 0.0);      // cosinus et sinus de l'angle de braquage des roues avant
 float sdBox3(vec3 p, vec3 b, float r){
   vec3 q = abs(p) - b + r;
   return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
@@ -298,9 +299,8 @@ float map(vec3 p){
   }
   // <<< CRASH
   if (bump < d) { d = bump; gMat = 3.0; }
-  float st = front ? uCarState.y * 0.32 * sign(p.x) : 0.0;
   vec3 pw = vec3(ax - 0.830, wc.x, wc.y);
-  float cs = cos(st), sn = sin(st);
+  float cs = front ? gBraq.x : 1.0, sn = front ? gBraq.y * sign(p.x) : 0.0;      // braquage : cosinus et sinus calculés une fois par pixel, pas à chaque lecture de la forme
   pw.xz = vec2(pw.x * cs - pw.z * sn, pw.x * sn + pw.z * cs);
   // >>> CRASH roue pliée : elle braque de travers et se couche
   if (uDmgOn > 0.5) {
@@ -324,8 +324,10 @@ float map(vec3 p){
   if (uDmgOn > 0.5 && (p.x < 0.0 ? uParts2.x : uParts2.y) > 0.5) mir = 1e3;
   // <<< CRASH
   if (mir < d) { d = mir; gMat = 3.0; }
-  float scoop = sdBox3(vec3(ax - 0.985, p.y - 0.665, p.z + 0.87), vec3(0.045, 0.060, 0.160), 0.022);
-  if (uShape.x < 0.5) d = smax(d, -scoop, 0.014);
+  if (uShape.x < 0.5) {       // l'écope n'existe que sur le coupé
+    float scoop = sdBox3(vec3(ax - 0.985, p.y - 0.665, p.z + 0.87), vec3(0.045, 0.060, 0.160), 0.022);
+    d = smax(d, -scoop, 0.014);
+  }
   // >>> DÉTAIL berlines et break : quatre portes, donc une seconde poignée (le même relief, replié en z : aucun coût) ; elle suit le galbe de la hanche
   float handle = sdBox3(vec3(ax - 0.945 + 0.030 * smoothstep(0.70, 0.80, p.y) - 0.95 * hip, p.y - 0.812, uShape.x > 0.5 ? abs(p.z + 0.615) - 0.305 : p.z + 0.30), vec3(0.014, 0.011, 0.062), 0.009);
   // <<< DÉTAIL
@@ -600,6 +602,7 @@ vec3 habitacle(vec3 p, vec3 rd, vec3 rdW){
 
 void main(){
   vec3 rdW = normalize(vWorld - uCam);
+  gBraq = vec2(cos(uCarState.y * 0.32), sin(uCarState.y * 0.32));
   vec3 ro = (uCam - uCarPos) * uCarRot;
   vec3 rd = rdW * uCarRot;
   vec3 inv = 1.0 / rd;

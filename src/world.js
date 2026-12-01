@@ -31,6 +31,7 @@ const PASTEL = ['#e9a39c', '#dcb0c6', '#a4dab4', '#9bd4cc', '#f0da94', '#f3c096'
 const TOWER = ['#7fa6a8', '#8aa0b4', '#b5a48e', '#6f8f9a', '#9fb3b8'].map(lin);
 const WHITE = lin('#efeae0');
 const WOOD = lin('#8a6a4a');
+const GUIRL = [0.46, 0.30, 0.12], JARD = [0.58, 0.54, 0.48], HAIE = [0.5, 0.5, 0.5];
 const NEON = [[1.0, 0.22, 0.48], [0.18, 0.85, 0.85], [1.0, 0.62, 0.16], [0.75, 0.35, 1.0]];
 const AWN = ['#c8553d', '#2f7f7a', '#d8a13a', '#3a5f94', '#b84a6a'].map(lin);
 const UMB = ['#d9534a', '#e8b23c', '#2f8f8a', '#3d6fb0', '#f1ece2', '#e07a3c'].map(lin);
@@ -304,7 +305,7 @@ export class World {
     this.rightV = new Float32Array(this.ROWS * RP.length * 6);
     this.leftV = new Float32Array(this.ROWS * LP.length * 6);
     this.boxes = new Float32Array(MAXBOX * 16); this.nBoxes = 0;
-    this.palms = new Float32Array(MAXPALM * 8); this.nPalms = 0;
+    this.palms = new Float32Array(MAXPALM * 8); this.nPalms = 0; this.palmS = new Float64Array(MAXPALM);
     this.people = new Float32Array(MAXPPL * 8); this.nPeople = 0;
     this.cards = new Float32Array(MAXCARD * 8); this.nCards = 0;
     this.builtS = -1e9; this.builtT = -1e9; this.sStart = 0; this.sEnd = 0;
@@ -314,6 +315,7 @@ export class World {
     this.pietons = []; this.pietonsPartis = new Set(); this.ragdolls = [];       // TERRAIN : passants proches, passants percutés
     this.cross = []; this._feu = { bd: 2, tr: 0 }; this.tFeu = 0; this.xrng = mulberry32(4242);      // CARREFOUR : voitures qui traversent, horloge des feux
     this._a = {}; this._b = {};
+    this._blocs = new Map(); this._cap = null;      // CACHE
   }
 
   static stripIndices(rows, k) {
@@ -613,7 +615,11 @@ export class World {
   // <<< MANNEQUIN
   // <<< TERRAIN
   // >>> CASSE objets cassables : les boîtes (et l'ombre, et les personnes) ajoutées après objet(type, s, d) forment un seul objet, jusqu'au prochain objet()
-  objet(type, s, d) { this._obj = type && this.casse ? this.casse.objet(type, s, d) : null; }
+  objet(type, s, d) {
+    const K = this._cap;      // CACHE : à blanc, l'objet est noté ; son numéro (à partir de 1) tient lieu de groupe
+    if (K) { if (type) { K.objs.push(type, s, d); this._obj = K.objs.length / 3; } else this._obj = null; return; }
+    this._obj = type && this.casse ? this.casse.objet(type, s, d) : null;
+  }
   // <<< CASSE
   curbH(s) {
     const cs = Math.abs(((s + 240) % 480 + 480) % 480 - 240);
@@ -630,10 +636,11 @@ export class World {
 
   needsBuild(time) {
     if (Math.abs(this.p.s - this.builtS) > 64) return 'tout';
-    return time - this.builtT > 2.0 ? 'passants' : '';
+    return this.passantsDus || time - this.builtT > 2.0 ? 'passants' : '';
   }
 
   buildPeople(time) {
+    this.passantsDus = false;
     this.nPeople = 0;
     this.nCards = this.nCardsFixe;
     this.genPeople(time);
@@ -675,11 +682,33 @@ export class World {
         this.leftV[i++] = s; this.leftV[i++] = d; this.leftV[i++] = a.th;
       }
     }
+    // >>> ÉTALEMENT les passants (un quart du coût d'une reconstruction) sont refaits à l'image suivante. D'ici là ceux d'avant restent,
+    // simplement ramenés à la nouvelle origine du rendu, avec leurs ombres rangées derrière celles du nouveau décor.
+    const report = !!this.casse && this.nPeople > 0 && this.nCardsFixe !== undefined;
+    let nOmb = 0;
+    if (report) {
+      const dx = this._ox - ox, dz = this._oz - oz, P = this.people, C = this.cards;
+      for (let i = 0; i < this.nPeople * 8; i += 8) { P[i] += dx; P[i + 2] += dz; }
+      nOmb = Math.max(0, this.nCards - this.nCardsFixe);
+      const T = this._omb || (this._omb = new Float32Array(MAXCARD * 8));
+      T.set(C.subarray(this.nCardsFixe * 8, this.nCards * 8));
+      for (let i = 0; i < nOmb * 8; i += 8) { T[i] += dx; T[i + 2] += dz; }
+    }
+    this._ox = ox; this._oz = oz;
+    // <<< ÉTALEMENT
     // décor instancié
-    this.nBoxes = 0; this.nPalms = 0; this.nPeople = 0; this.nCards = 0;
+    this.nBoxes = 0; this.nPalms = 0; this.nCards = 0;
+    if (!report) this.nPeople = 0;
     /* >>> CASSE */ if (this.casse) this.casse.debut(); /* <<< CASSE */
     const b0 = Math.floor(sStart / CFG.block), b1 = Math.floor(sEnd / CFG.block);
-    for (let b = b0; b <= b1; b++) { this.genLeft(b); this.genRight(b); }
+    // GRAPPES : les boîtes sont rangées par pâté de maisons et par côté de la route ; chaque paquet reçoit sa sphère englobante
+    this.nGrB = 0;
+    for (const [k, e] of this._blocs) if (e.sE < sStart - 400 || e.sE > sEnd + 2400) this._blocs.delete(k);
+    for (let b = b0; b <= b1; b++) {
+      let i0 = this.nBoxes, e = this.enCache(b * 4, this.genLeft, b); this.grappeBoites(i0, this.nBoxes, e);
+      i0 = this.nBoxes; e = this.enCache(b * 4 + 1, this.genRight, b); this.grappeBoites(i0, this.nBoxes, e);
+    }
+    const iGuirl = this.nBoxes;
     for (let row = 0; row < 2; row++) {
       const c = row === 0 ? CFG.palmA : CFG.palmB;
       for (let k = Math.ceil((sStart + 4) / c.sp); k <= Math.floor((sEnd - 4) / c.sp); k++) {
@@ -689,25 +718,216 @@ export class World {
         this.addPalm(p.s, p.d, 0.16, p.h, p.v * 6.283, la, lb, row === 0 ? 0.95 : 1.12);
       }
     }
-    for (let k = Math.ceil((sStart + 8) / 13); k < Math.floor((sEnd - 20) / 13); k++) {
-      const p0 = this.palm(0, k), p1 = this.palm(0, k + 1);
-      /* >>> CASSE */ this.objet('guirlande', (p0.s + p1.s) / 2, 9.4); /* <<< CASSE */
-      for (let i = 1; i < 9; i++) {
-        const t = i / 9;
-        this.addBox(lerp(p0.s, p1.s, t), 9.4, 0.16 + 5.6 - 1.1 * Math.sin(Math.PI * t), 0.09, 0.11, 0.09, 5, [0.46, 0.30, 0.12], 0.5);
-      }
-      const ms = (p0.s + p1.s) / 2;
-      /* >>> CASSE */ this.objet('jardiniere', ms, 8.60); /* <<< CASSE */
-      this.addBox(ms, 8.60, 0.16, 2.4, 0.36, 0.56, 6, [0.58, 0.54, 0.48], 0.4);
-      this.addBox(ms, 8.60, 0.48, 2.2, 0.30, 0.44, 7, [0.5, 0.5, 0.5], 0.13 + (k % 5) * 0.2);
-    }
+    for (let k = Math.ceil((sStart + 8) / 13); k < Math.floor((sEnd - 20) / 13); k++) this.enCache(k * 4 + 2, this.travee, k);
     /* >>> CASSE */ this.objet(); /* <<< CASSE */
+    for (let i = iGuirl; i < this.nBoxes; i += 110) this.grappeBoites(i, Math.min(this.nBoxes, i + 110));      // guirlandes et jardinières, par tronçons de 130 m
+    this.trierPalmiers(sP);      // LOD
     this.nCardsFixe = this.nCards;
+    if (report) {
+      // ÉTALEMENT : le registre de casse est clos tout de suite (le jeu s'en sert dès le pas suivant), les passants attendront une image
+      if (this.casse.aFinir) this.casse.finir();
+      nOmb = Math.min(nOmb, MAXCARD - this.nCards);
+      this.cards.set(this._omb.subarray(0, nOmb * 8), this.nCards * 8);
+      this.nCards += nOmb;
+      this.passantsDus = true;
+      this.builtS = sP;
+      return;
+    }
     this.genPeople(time);
     this.builtS = sP; this.builtT = time;
   }
 
+  // >>> CACHE
+  // Le décor est reconstruit tous les 64 m sur 1 680 m : chaque pâté de maisons était recalculé une vingtaine de fois à l'identique.
+  // Désormais un générateur ne tourne qu'une fois par bloc. Il tourne « à blanc » (relever) : rien n'entre dans le décor ni dans le
+  // registre de casse.js, tout ce qu'il produit est noté tel quel, en coordonnées absolues, avec l'objet cassable auquel chaque boîte,
+  // ombre ou personne appartient. Puis poser() recopie le bloc dans le décor à chaque reconstruction, en rejouant dans le même ordre ce
+  // que la génération directe faisait au passage : bords du décor, objets déjà cassés, palmiers abattus, inscription au registre.
+  // Même décor au bit près ; la reconstruction ne coûte plus que la recopie.
+  enCache(cle, fn, arg) {
+    if (!this.casse || this._cap) { fn.call(this, arg); return null; }
+    let e = this._blocs.get(cle);
+    if (!e) { e = this.relever(fn, arg); this._blocs.set(cle, e); }
+    return this.poser(e) ? e : null;
+  }
+  // PRÉVOYANCE : à appeler une fois par image. Le prochain pâté de maisons à entrer dans le décor (et ses travées de guirlandes) est
+  // généré d'avance, un morceau par image, pendant que rien ne presse : le jour de la reconstruction, tout est déjà dans le cache et
+  // il ne reste qu'à recopier. C'est ce qu'apporterait un fil d'exécution à part, sans avoir à en créer un.
+  prevoir() {
+    if (!this.casse || this._cap || !this._blocs.size) return;
+    const K = this._blocs, b = Math.floor(this.sEnd / CFG.block) + 1;
+    if (!K.has(b * 4)) { K.set(b * 4, this.relever(this.genLeft, b)); return; }
+    if (!K.has(b * 4 + 1)) { K.set(b * 4 + 1, this.relever(this.genRight, b)); return; }
+    for (let k = Math.floor((this.sEnd - 20) / 13), n = 0; n < 8; n++, k++) if (!K.has(k * 4 + 2)) { K.set(k * 4 + 2, this.relever(this.travee, k)); return; }
+  }
+  // une travée de la promenade : la guirlande entre deux palmiers et la jardinière sous son milieu
+  travee(k) {
+    const p0 = this.palm(0, k), p1 = this.palm(0, k + 1);
+    /* >>> CASSE */ this.objet('guirlande', (p0.s + p1.s) / 2, 9.4); /* <<< CASSE */
+    for (let i = 1; i < 9; i++) {
+      const t = i / 9;
+      this.addBox(lerp(p0.s, p1.s, t), 9.4, 0.16 + 5.6 - 1.1 * Math.sin(Math.PI * t), 0.09, 0.11, 0.09, 5, GUIRL, 0.5);
+    }
+    const ms = (p0.s + p1.s) / 2;
+    /* >>> CASSE */ this.objet('jardiniere', ms, 8.60); /* <<< CASSE */
+    this.addBox(ms, 8.60, 0.16, 2.4, 0.36, 0.56, 6, JARD, 0.4);
+    this.addBox(ms, 8.60, 0.48, 2.2, 0.30, 0.44, 7, HAIE, 0.13 + (k % 5) * 0.2);
+  }
+  relever(fn, arg) {
+    const K = this._cap = { B: [], xB: [], oB: [], P: [], C: [], xC: [], oC: [], objs: [], pers: [] };
+    this._obj = null;
+    fn.call(this, arg);
+    this._cap = null; this._obj = null;
+    let s0 = 1e18, s1 = -1e18;
+    for (let i = 2; i < K.xB.length; i += 3) { if (K.xB[i] < s0) s0 = K.xB[i]; if (K.xB[i] > s1) s1 = K.xB[i]; }
+    let o0 = 1e18, o1 = -1e18;
+    for (let i = 1; i < K.objs.length; i += 3) { if (K.objs[i] < o0) o0 = K.objs[i]; if (K.objs[i] > o1) o1 = K.objs[i]; }
+    // sphère englobante des boîtes du bloc, en coordonnées absolues : elle sert telle quelle tant que le bloc est posé en entier
+    const g = [0, 0, 0, 0];
+    if (K.oB.length) {
+      let x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18, z0 = 1e18, z1 = -1e18;
+      for (let i = 0, n = K.oB.length; i < n; i++) { const x = K.xB[i * 3], y = Math.fround(K.B[i * 16 + 1]) + Math.fround(K.B[i * 16 + 5]) * 0.5, z = K.xB[i * 3 + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+      g[0] = (x0 + x1) / 2; g[1] = (y0 + y1) / 2; g[2] = (z0 + z1) / 2;
+      for (let i = 0, n = K.oB.length; i < n; i++) {
+        const dx = K.xB[i * 3] - g[0], dy = K.B[i * 16 + 1] + K.B[i * 16 + 5] * 0.5 - g[1], dz = K.xB[i * 3 + 1] - g[2], a = K.B[i * 16 + 4], b = K.B[i * 16 + 5], c = K.B[i * 16 + 6];
+        g[3] = Math.max(g[3], Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.5 * Math.sqrt(a * a + b * b + c * c));
+      }
+      g[3] = g[3] * 1.02 + 0.2;
+    }
+    return { g, o0, o1, vu: false, nB: K.oB.length, B: new Float32Array(K.B), xB: new Float64Array(K.xB), oB: new Uint16Array(K.oB), s0, s1,
+      nP: K.P.length / 10, P: new Float64Array(K.P), nC: K.oC.length, C: new Float32Array(K.C), xC: new Float64Array(K.xC), oC: new Uint16Array(K.oC),
+      objs: K.objs, O: new Array(K.objs.length / 3 + 1).fill(null), pers: K.pers, poses: null, sE: (s1 + s0) / 2 };
+  }
+  poser(e) {
+    const c = this.casse, ox = this.origin.x, oz = this.origin.z, O = e.O, J = e.objs;
+    // les objets cassables du bloc : null hors de portée du joueur, 0 si déjà cassé
+    // (casse.js ne tient le registre que de −110 à +160 m du joueur : pour un bloc entièrement dehors, la question ne se pose même pas ;
+    // c'étaient plus de trois mille appels par reconstruction, presque tous pour s'entendre répondre « trop loin »)
+    let inscrits = false;
+    const pS = this.p.s;
+    if (J.length && e.o1 >= pS - 110 && e.o0 <= pS + 160) {
+      for (let k = 0, i = 0; i < J.length; k++, i += 3) { const o = O[k + 1] = c.objet(J[i], J[i + 1], J[i + 2]); if (o !== null) inscrits = true; }
+      e.vu = true;
+    } else if (e.vu) { O.fill(null); e.vu = false; }
+    const B = this.boxes, X = e.xB, sA = this.sStart - 40, sB = this.sEnd + 40;
+    const entier = !inscrits && e.s0 >= sA && e.s1 <= sB && this.nBoxes + e.nB <= MAXBOX;
+    if (entier) {
+      // cas courant (bloc loin du joueur, entier) : recopie d'un seul tenant
+      const b0 = this.nBoxes * 16;
+      B.set(e.B, b0);
+      for (let i = 0; i < e.nB; i++) { B[b0 + i * 16] = X[i * 3] - ox; B[b0 + i * 16 + 2] = X[i * 3 + 1] - oz; }
+      this.nBoxes += e.nB;
+    } else for (let i = 0; i < e.nB; i++) {
+      const sb = X[i * 3 + 2];
+      if (this.nBoxes >= MAXBOX || sb < sA || sb > sB) continue;
+      const o = O[e.oB[i]];
+      if (o === 0) continue;
+      const j = this.nBoxes++ * 16, q = i * 16;
+      for (let k = 0; k < 16; k++) B[j + k] = e.B[q + k];
+      B[j] = X[i * 3] - ox; B[j + 2] = X[i * 3 + 1] - oz;
+      if (o) c.boite(o, j, sb, B[j + 13]);
+    }
+    const P = this.palms, Q = e.P;
+    for (let i = 0, q = 0; i < e.nP; i++, q += 10) {
+      const sp = Q[q + 2];
+      if (this.nPalms >= MAXPALM || sp < this.sStart || sp > this.sEnd) continue;
+      if (!c.palmier(this.nPalms, sp, Q[q + 3], Q[q + 4], Q[q + 5], Q[q + 6], Q[q + 7], Q[q + 8], Q[q + 9])) continue;
+      this.palmS[this.nPalms] = sp;
+      const j = this.nPalms++ * 8;
+      P[j] = Q[q] - ox; P[j + 1] = Q[q + 4]; P[j + 2] = Q[q + 1] - oz; P[j + 3] = Q[q + 5]; P[j + 4] = Q[q + 6]; P[j + 5] = Q[q + 7]; P[j + 6] = Q[q + 8]; P[j + 7] = Q[q + 9];
+    }
+    const C = this.cards;
+    for (let i = 0; i < e.nC; i++) {
+      if (this.nCards >= MAXCARD) continue;
+      const o = O[e.oC[i]];
+      if (o === 0) continue;
+      if (o) c.carte(o, this.nCards * 8);
+      const j = this.nCards++ * 8, q = i * 8;
+      for (let k = 0; k < 8; k++) C[j + k] = e.C[q + k];
+      C[j] = e.xC[i * 2] - ox; C[j + 2] = e.xC[i * 2 + 1] - oz;
+    }
+    // les personnes posées par le décor (leur fiche est créée par casse.js la première fois, puis réutilisée)
+    const R = e.pers;
+    if (!e.poses) { e.poses = []; for (let i = 0; i < R.length; i += 6) { c.poser(O[R[i]], R[i + 1], R[i + 2], R[i + 3], R[i + 4], R[i + 5]); e.poses.push(c.poses[c.poses.length - 1]); } }
+    else for (let i = 0, n = 0; i < R.length; i += 6, n++) { const q = e.poses[n], o = O[R[i]]; c.poses.push(q); if (o) (o.occ || (o.occ = [])).push(q.k); }
+    return entier;
+  }
+  // une ombre posée par le décor, en coordonnées absolues (pour le cache)
+  addCardAbs(ax, y, az, len, wid, alpha, vel, th) {
+    const K = this._cap;
+    if (K) { K.xC.push(ax, az); K.C.push(0, y, 0, len, wid, alpha, vel, th); K.oC.push(this._obj || 0); return; }
+    this.addCard(ax - this.origin.x, y, az - this.origin.z, len, wid, alpha, vel, th);
+  }
+  // <<< CACHE
+  // >>> LOD GRAPPES
+  // Les palmiers sont triés le long de la route. Deux usages :
+  // - niveaux de détail de l'image du jeu : trois tranches d'abscisse (palmLod : nombre de palmiers avant 260 m, avant 680 m). Le décor est
+  //   reconstruit tous les 64 m et la route ne tourne jamais assez pour rapprocher beaucoup un palmier : ceux de la tranche 1 restent à plus
+  //   de 185 m de la caméra, ceux de la tranche 2 à plus de 400 m (voir meshes.js pour l'écart de forme que cela autorise) ;
+  // - grappes (comme les boîtes) : des paquets de palmiers voisins avec leur sphère englobante, pour que chaque face du cube
+  //   d'environnement ne dessine que les paquets qu'elle voit, au lieu de tout le décor six fois par image.
+  trierPalmiers(sP) {
+    const n = this.nPalms, P = this.palms, S = this.palmS, T = this._tri || (this._tri = new Float32Array(MAXPALM * 8)), rang = this._rang || (this._rang = new Uint16Array(MAXPALM));
+    const ordre = this._ordre || (this._ordre = []);
+    ordre.length = n;
+    for (let i = 0; i < n; i++) ordre[i] = i;
+    ordre.sort((a, b) => S[a] - S[b] || a - b);
+    const L = this.palmLod || (this.palmLod = [0, 0]);
+    L[0] = L[1] = 0;
+    for (let j = 0; j < n; j++) {
+      const i = ordre[j];
+      rang[i] = j;
+      for (let k = 0; k < 8; k++) T[j * 8 + k] = P[i * 8 + k];
+      if (S[i] < sP + 260) L[0]++;
+      if (S[i] < sP + 680) L[1]++;
+    }
+    P.set(T.subarray(0, n * 8));
+    if (this.casse) for (const q of this.casse.palms) q.idx = rang[q.idx];      // les palmiers à abattre suivent leur nouvelle place
+    // grappes de 10 palmiers ; un palmier tient dans une sphère centrée à mi-hauteur : demi-hauteur, plus l'inclinaison et les palmes (7 m)
+    const G = this.grP || (this.grP = new Float32Array(Math.ceil(MAXPALM / 10) * 6));
+    this.nGrP = 0;
+    for (let i0 = 0; i0 < n; i0 += 10) {
+      const i1 = Math.min(n, i0 + 10);
+      let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9;
+      for (let i = i0; i < i1; i++) { const x = P[i * 8], y = P[i * 8 + 1] + P[i * 8 + 3] * 0.5, z = P[i * 8 + 2]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, cz = (z0 + z1) / 2;
+      let r = 0;
+      for (let i = i0; i < i1; i++) r = Math.max(r, Math.hypot(P[i * 8] - cx, P[i * 8 + 1] + P[i * 8 + 3] * 0.5 - cy, P[i * 8 + 2] - cz) + P[i * 8 + 3] * 0.5 + 7);
+      const g = this.nGrP++ * 6;
+      G[g] = i0; G[g + 1] = i1 - i0; G[g + 2] = cx; G[g + 3] = cy; G[g + 4] = cz; G[g + 5] = r;
+    }
+  }
+  // Sphère englobante des boîtes i0 à i1 (une boîte ne dépasse jamais sa taille : voir BOX_VS). e : le bloc du cache dont elles viennent,
+  // s'il a été posé en entier (sa sphère est déjà calculée, il suffit de la ramener à l'origine du rendu).
+  grappeBoites(i0, i1, e = null) {
+    if (i1 <= i0) return;
+    const B = this.boxes, G = this.grB || (this.grB = new Float32Array(256 * 6));
+    if (this.nGrB >= 256) { G[(this.nGrB - 1) * 6 + 1] += i1 - i0; G[(this.nGrB - 1) * 6 + 5] = 1e9; return; }      // (jamais atteint : une quarantaine de grappes)
+    const g = this.nGrB++ * 6;
+    G[g] = i0; G[g + 1] = i1 - i0;
+    if (e) { G[g + 2] = e.g[0] - this.origin.x; G[g + 3] = e.g[1]; G[g + 4] = e.g[2] - this.origin.z; G[g + 5] = e.g[3]; return; }
+    let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9;
+    for (let i = i0 * 16; i < i1 * 16; i += 16) { const x = B[i], y = B[i + 1] + B[i + 5] * 0.5, z = B[i + 2]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, cz = (z0 + z1) / 2;
+    let r = 0;
+    for (let i = i0 * 16; i < i1 * 16; i += 16) {
+      const dx = B[i] - cx, dy = B[i + 1] + B[i + 5] * 0.5 - cy, dz = B[i + 2] - cz, a = B[i + 4], b = B[i + 5], c = B[i + 6];
+      const q = Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.5 * Math.sqrt(a * a + b * b + c * c);
+      if (q > r) r = q;
+    }
+    G[g + 2] = cx; G[g + 3] = cy; G[g + 4] = cz; G[g + 5] = r * 1.02 + 0.2;
+  }
+  // <<< LOD GRAPPES
   addBox(s, d, y, sx, sy, sz, style, col, seed, p0 = 0, p1 = 0) {
+    const K = this._cap;
+    if (K) {       // CACHE : relevé à blanc (les bords du décor et les objets cassés sont vus à la pose)
+      if (!this._jetee && d > 7.6 && d < 150 && jctDist(s) < (d < 19.6 ? 12 : 7.5 + sx * 0.5)) return;
+      const a = this.road.at(s, this._a);
+      K.xB.push(a.x + Math.cos(a.th) * d, a.z - Math.sin(a.th) * d, s);
+      K.B.push(0, y, 0, a.th, sx, sy, sz, style, col[0], col[1], col[2], seed, s, d, p0, p1);
+      K.oB.push(this._obj || 0);
+      return;
+    }
     if (this.nBoxes >= MAXBOX || s < this.sStart - 40 || s > this.sEnd + 40) return;
     if (!this._jetee && d > 7.6 && d < 150 && jctDist(s) < (d < 19.6 ? 12 : 7.5 + sx * 0.5)) return;      // CARREFOUR : passage dégagé
     /* >>> CASSE objet déjà cassé : ses boîtes ne reviennent pas */ if (this._obj === 0) return; /* <<< CASSE */
@@ -720,9 +940,12 @@ export class World {
     /* >>> CASSE */ if (this._obj) this.casse.boite(this._obj, i, s, d); /* <<< CASSE */
   }
   addPalm(s, d, y, h, rot, leanX, leanZ, sc) {
+    const K = this._cap;
+    if (K) { const a = this.road.at(s, this._a); K.P.push(a.x + Math.cos(a.th) * d, a.z - Math.sin(a.th) * d, s, d, y, h, rot, leanX, leanZ, sc); return; }      // CACHE
     if (this.nPalms >= MAXPALM || s < this.sStart || s > this.sEnd) return;
     /* >>> CASSE palmier abattu : il ne revient pas */ if (this.casse && !this.casse.palmier(this.nPalms, s, d, y, h, rot, leanX, leanZ, sc)) return; /* <<< CASSE */
     const a = this.road.at(s, this._a);
+    this.palmS[this.nPalms] = s;      // LOD : l'abscisse, pour le tri
     const i = this.nPalms++ * 8, P = this.palms;
     P[i] = a.x + Math.cos(a.th) * d - this.origin.x; P[i + 1] = y; P[i + 2] = a.z - Math.sin(a.th) * d - this.origin.z; P[i + 3] = h;
     P[i + 4] = rot; P[i + 5] = leanX; P[i + 6] = leanZ; P[i + 7] = sc;
@@ -741,6 +964,7 @@ export class World {
   }
   addPerson(s, d, y, h, seed, vel) {
     // >>> CASSE les personnes posées par le décor (terrasses, abribus, bar, volley, jetées) sont gardées à part et rendues avec les passants : on peut les percuter
+    if (this._cap) { this._cap.pers.push(this._obj || 0, s, d, y, h, seed); return; }      // CACHE
     if (!this._gp && this.casse) { this.casse.poser(this._obj, s, d, y, h, seed); return; }
     // <<< CASSE
     if (this.nPeople >= MAXPPL || s < this.sStart + 2 || s > this.sEnd - 2) return;
@@ -864,7 +1088,7 @@ export class World {
           }
           const a = this.road.at(ts, this._a);
           /* >>> CASSE */ this.objet('parasolT', ts, td); /* <<< CASSE */
-          this.addCard(a.x + Math.cos(a.th) * td - this.origin.x, yc + 0.01, a.z - Math.sin(a.th) * td - this.origin.z, 9.0, 2.7, 0.36, 0, a.th);
+          this.addCardAbs(a.x + Math.cos(a.th) * td, yc + 0.01, a.z - Math.sin(a.th) * td, 9.0, 2.7, 0.36, 0, a.th);
         }
         /* >>> CASSE */ this.objet('bac', s + 0.7, -11.55); /* <<< CASSE */
         this.addBox(s + 0.7, -11.55, yc, 0.55, 0.95, 2.4, 7, col, rng());
@@ -995,7 +1219,7 @@ export class World {
       if (rng() < 0.6) this.addBox(s + (rng() - 0.5) * 5, d + 2.5 + rng() * 2, y + 0.01, 0.9, 0.03, 1.8, 8, UMB[Math.floor(rng() * UMB.length)], rng());
       const a = this.road.at(s, this._a);
       /* >>> CASSE */ this.objet('parasol', s, d); /* <<< CASSE */
-      this.addCard(a.x + Math.cos(a.th) * d - this.origin.x, y + 0.02, a.z - Math.sin(a.th) * d - this.origin.z, 9.0, 2.2, 0.34, 0, a.th);
+      this.addCardAbs(a.x + Math.cos(a.th) * d, y + 0.02, a.z - Math.sin(a.th) * d, 9.0, 2.2, 0.34, 0, a.th);
     }
     /* >>> CASSE */ this.objet(); /* <<< CASSE */
     // muret entre la promenade et le sable, avec un passage tous les 60 m
@@ -1170,8 +1394,13 @@ export class World {
   // voitures garées le long du trottoir côté ville, toujours aux mêmes places
   parkedNear(out) {
     const p = this.p;
+    // (la liste ne change que lorsque le joueur passe une place de stationnement ou qu'une voiture garée est arrachée : elle était
+    // refaite à chaque image, une centaine d'objets et près de sept cents sinus)
+    const kA = Math.floor((p.s - 40) / 6.6), kB = Math.floor((p.s + 1460) / 6.6), v = this.parkV | 0;
+    if (out._kA === kA && out._kB === kB && out._v === v) return out;
+    out._kA = kA; out._kB = kB; out._v = v;
     out.length = 0;
-    for (let k = Math.floor((p.s - 40) / 6.6); k <= Math.floor((p.s + 1460) / 6.6); k++) {
+    for (let k = kA; k <= kB; k++) {
       if (hashN(k * 3.17 + 11) > 0.55) continue;
       const s = k * 6.6 + 3.3;
       // >>> CRASH voiture garée arrachée de sa place

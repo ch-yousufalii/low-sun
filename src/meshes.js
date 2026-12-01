@@ -50,6 +50,7 @@ export function palmMesh() {
   }
   const nTronc = idx.length;
   const NF = 36, SEG = 5, HW = 0.60;
+  const bases = [];                     // LOD : premier sommet de chaque palme
   const rng = mulberry32(77);
   const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -72,6 +73,7 @@ export function palmMesh() {
       pts.push([hx * rr, yy, hz * rr]);
     }
     const base = v.length / 9, i0f = idx.length;
+    bases.push(base);
     for (let j = 0; j <= SEG; j++) {
       const a = pts[Math.max(0, j - 1)], b = pts[Math.min(SEG, j + 1)];
       const T = norm([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
@@ -98,6 +100,7 @@ export function palmMesh() {
     if (kind < 2 && pente < plat) { plat = pente; palme = { debut: i0f, n: idx.length - i0f, centre: [(pm[0] + pn[0]) / 2, (pm[1] + pn[1]) / 2, (pm[2] + pn[2]) / 2], az: phi, L }; }
   }
   // régime de noix de coco sous la couronne : de petits octaèdres aux normales lissées (le budget de sommets va aux palmes)
+  const iNoix = idx.length;
   {
     const IV = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
     const IF = [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0], [4, 3, 0], [1, 3, 4], [5, 3, 1], [0, 3, 5]];
@@ -108,6 +111,26 @@ export function palmMesh() {
       for (const f of IF) idx.push(b + f[0], b + f[1], b + f[2]);
     }
   }
-  return { v: new Float32Array(v), idx: new Uint16Array(idx), nTronc, palme };
+  // >>> LOD niveaux de détail des palmiers debout du décor : les mêmes sommets, moins de triangles. On saute des anneaux du tronc et des
+  // tronçons de palme (le dessin des folioles vient des uv, qui restent justes) ; l'écart avec la forme complète est la flèche de la
+  // courbe sur le tronçon sauté : 12 cm au pire au niveau 1 (dessiné au-delà de 150 m, où un pixel couvre 10 cm), 24 cm au niveau 2
+  // (au-delà de 550 m, un pixel couvre 37 cm). Pas de bouchons (invisibles sur un palmier debout) ; au niveau 2, plus de noix (un demi-pixel).
+  const niveau = (anneaux, troncons, noix) => {
+    const o = [];
+    for (let k = 0; k < anneaux.length - 1; k++) for (let a = 0; a < NS; a++) {
+      const i0 = anneaux[k] * (NS + 1) + a, i1 = i0 + 1, i2 = anneaux[k + 1] * (NS + 1) + a, i3 = i2 + 1;
+      o.push(i0, i2, i1, i1, i2, i3);
+    }
+    for (const base of bases) for (let k = 0; k < troncons.length - 1; k++) for (const h of [0, 2]) {
+      const i0 = base + troncons[k] * 4 + h, i1 = i0 + 1, i2 = base + troncons[k + 1] * 4 + h, i3 = i2 + 1;
+      o.push(i0, i2, i1, i1, i2, i3);
+    }
+    if (noix) for (let i = iNoix; i < idx.length; i++) o.push(idx[i]);
+    return o;
+  };
+  const l1 = niveau([0, 1, 2, 4, 6, 8, 10], [0, 2, 4, 5], true), l2 = niveau([0, 3, 6, 10], [0, 2, 5], false);
+  const lod = [{ debut: 0, n: idx.length }, { debut: idx.length, n: l1.length }, { debut: idx.length + l1.length, n: l2.length }];
+  // <<< LOD
+  return { v: new Float32Array(v), idx: new Uint16Array(idx), idxLod: new Uint16Array([...idx, ...l1, ...l2]), lod, nTronc, palme };
 }
 // <<< ARBRES

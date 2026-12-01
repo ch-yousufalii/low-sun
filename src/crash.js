@@ -151,7 +151,7 @@ export class Crash {
   clearAll() {
     const T = this.world.traffic;
     for (let i = T.length - 1; i >= 0; i--) if (T[i].body) T.splice(i, 1);
-    this.bodies.length = 0; this.parkedGone.clear(); this.parkS = -1e9;
+    this.bodies.length = 0; this.parkedGone.clear(); this.world.parkV = (this.world.parkV | 0) + 1; this.parkS = -1e9;
     this.P.n = 0; this.D.n = 0; this.nSk = 0; this.skHead = 0;
     this.pb.dm = mkDamage(); this.pb.crF = this.pb.crR = 0; this.pb.smoke = 0; this.pb.wOff.fill(0);
     // >>> EFFETS
@@ -293,7 +293,7 @@ export class Crash {
       const gone = bad || (b.ref && w.traffic.indexOf(b.ref) < 0) || b.s < p.s - 170 || b.s > p.s + 1500;
       if (gone) { if (b.ref) { const k = w.traffic.indexOf(b.ref); if (k >= 0) w.traffic.splice(k, 1); } this.bodies.splice(i, 1); }
     }
-    if (this.parkedGone.size > 40 && Math.abs(p.s - (this.pgS || 0)) > 500) { this.pgS = p.s; for (const k of this.parkedGone) if (Math.abs(k * 6.6 + 3.3 - p.s) > 3000) this.parkedGone.delete(k); this.parkS = -1e9; }
+    if (this.parkedGone.size > 40 && Math.abs(p.s - (this.pgS || 0)) > 500) { this.pgS = p.s; for (const k of this.parkedGone) if (Math.abs(k * 6.6 + 3.3 - p.s) > 3000) { this.parkedGone.delete(k); this.world.parkV = (this.world.parkV | 0) + 1; } this.parkS = -1e9; }
     if (this.bodies.length > 44) {
       let far = -1, fd = 0;
       for (let i = 0; i < this.bodies.length; i++) { const b = this.bodies[i]; const dd = Math.abs(b.s - p.s); if (b.sleep && dd > fd) { fd = dd; far = i; } }
@@ -339,12 +339,12 @@ export class Crash {
     // le joueur en perdition n'est plus une voiture qu'on suit sagement : c'est une épave comme les autres, qu'il faut avoir vue à temps
     const duJoueur = this.playerDyn && c.dir > 0 && Math.abs(lead - (p.s - c.s)) < 1e-4;
     if (duJoueur) g0 += 0.01;
-    const chk = (bs, bd, bv, ext, X) => {
-      const g = (bs - c.s) * c.dir;
-      if (g > 0.5 && g < 75 && g < g0 && Math.abs(bd - c.d) < 1.95 + ext) { g0 = g; best = bv; bd0 = bd; hz = X; }
-    };
-    for (const b of this.bodies) chk(b.s, b.d, b.vs * c.dir, b.eW - HW, b);
-    if (this.playerDyn) chk(pb.s, pb.d, pb.vs * c.dir, pb.eW - HW, pb);
+    // (les épaves, puis la voiture du joueur si elle est en perdition ; écrit en boucle simple : une fermeture était créée ici pour
+    // chaque voiture à chaque pas de simulation, plusieurs centaines par image)
+    for (let i = 0, B = this.bodies, n = B.length + (this.playerDyn ? 1 : 0); i < n; i++) {
+      const b = i < B.length ? B[i] : pb, g = (b.s - c.s) * c.dir;
+      if (g > 0.5 && g < 75 && g < g0 && Math.abs(b.d - c.d) < 1.95 + (b.eW - HW)) { g0 = g; best = b.vs * c.dir; bd0 = b.d; hz = b; }
+    }
     // la voiture de devant, intacte, qui pile devant l'accident : même danger, et celui qui la suit de trop près la percute
     let meneur = false;
     if (this.urgT > this.tSim - 4) for (const o of this.world.traffic) {
@@ -708,7 +708,8 @@ export class Crash {
 
   collide() {
     const w = this.world, pb = this.pb, h = this._hit;
-    const act = [pb];
+    const act = this._act || (this._act = []);      // (tableau réutilisé : cette liste était recréée à chaque pas de simulation)
+    act.length = 0; act.push(pb);
     for (const b of this.bodies) if (!b.sleep) act.push(b);
     const park = this.parked();
     for (let ai = 0; ai < act.length; ai++) {
@@ -852,7 +853,7 @@ export class Crash {
     const b = this.mkBody('garee', k.shape);
     b.s = k.s; b.d = k.d; b.paint = k.paint; b.parkK = Math.round((k.s - 3.3) / 6.6);
     setUpright(b, Math.PI);
-    this.parkedGone.add(b.parkK); this.parkS = -1e9; this.bodies.push(b);
+    this.parkedGone.add(b.parkK); this.world.parkV = (this.world.parkV | 0) + 1; this.parkS = -1e9; this.bodies.push(b);
     return b;
   }
 
@@ -1285,16 +1286,17 @@ export class Crash {
   // Les pièces détachées, pour un autre rendu : sorte, rang (quelle roue, quel côté), pose dans le repère de rendu.
   // pos : centre de la pièce ; rot : matrice 3×3 en colonnes (droite, haut, avant de la voiture d'origine) ; centre : ce même point dans le
   // repère de la voiture (origine au sol sous son centre). Un sommet v du maillage de la voiture se dessine en pos + rot · (v - centre).
-  pieces(out = []) {
-    const D = this.D, w = this.world, L = this._pl || (this._pl = []);
+  // (joueurSeul : seules les pièces de la voiture du joueur ; le rendu n'utilise que celles-là, inutile de poser les autres à chaque image)
+  pieces(out = [], joueurSeul = false) {
+    const D = this.D, w = this.world, L = this._pl || (this._pl = []), R = this._plR || (this._plR = new Float64Array(9));
     out.length = 0;
     for (let i = 0; i < D.n; i++) {
       const k = D.kind[i];
-      if (k === 0) continue;
+      if (k === 0 || (joueurSeul && D.hero[i] !== 1)) continue;
       const e = L[out.length] || (L[out.length] = { pos: [0, 0, 0], rot: new Float32Array(9), centre: [0, 0, 0], demi: [0, 0, 0] });
       const a = this.toWorld(D.s[i], D.d[i], this._b), ct = Math.cos(a.th), st = Math.sin(a.th);
       const qw = D.q[i * 4], qx = D.q[i * 4 + 1], qy = D.q[i * 4 + 2], qz = D.q[i * 4 + 3];
-      const R = [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy), 2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx), 2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)];
+      R[0] = 1 - 2 * (qy * qy + qz * qz); R[1] = 2 * (qx * qy - qw * qz); R[2] = 2 * (qx * qz + qw * qy); R[3] = 2 * (qx * qy + qw * qz); R[4] = 1 - 2 * (qx * qx + qz * qz); R[5] = 2 * (qy * qz - qw * qx); R[6] = 2 * (qx * qz - qw * qy); R[7] = 2 * (qy * qz + qw * qx); R[8] = 1 - 2 * (qx * qx + qy * qy);
       for (let c = 0; c < 3; c++) { const ax = R[c], ay = R[3 + c], az = R[6 + c]; e.rot[c * 3] = ct * ax + st * az; e.rot[c * 3 + 1] = ay; e.rot[c * 3 + 2] = -st * ax + ct * az; }
       e.pos[0] = a.x - w.origin.x; e.pos[1] = D.y[i]; e.pos[2] = a.z - w.origin.z;
       e.sorte = PIECES[k].nom; e.rang = D.idx[i]; e.joueur = D.hero[i] === 1; e.voiture = D.own[i]; e.repos = D.rest[i] === 1;
@@ -2461,30 +2463,40 @@ export class Crash {
     this.dcp = null; this.softOk = true;
   }
   // Copie de la profondeur de la scène dans une texture : la fumée s'y fond au lieu de couper net les carrosseries.
-  depthCopy() {
+  // À-COUP : la texture de copie est créée et vérifiée quand la cible de la scène est allouée (chargement, changement de résolution), et non
+  // à la première fumée. checkFramebufferStatus et getError attendent le GPU : en plein premier choc, c'était une image perdue ou plus.
+  // De même, la cible (tampon, taille) est donnée par main.js au lieu d'être redemandée au contexte à chaque image.
+  preparerProfondeur(fb, w, h) {
     const gl = this.gl;
-    if (!this.softOk) return null;
-    const fb = gl.getParameter(gl.FRAMEBUFFER_BINDING), vp = gl.getParameter(gl.VIEWPORT), w = vp[2], h = vp[3];
+    this.cible = { fb, w, h };
+    if (!this.softOk) return;
     let S = this.dcp;
-    if (!S || S.w !== w || S.h !== h) {
-      if (S) { gl.deleteTexture(S.tex); gl.deleteFramebuffer(S.fb); }
-      const tex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      const f2 = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, f2);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
-      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-      S = this.dcp = { tex, fb: f2, w, h };
-      if (!ok) { this.softOk = false; return null; }
-    }
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, S.fb);
+    if (S && S.w === w && S.h === h) return;
+    if (S) { gl.deleteTexture(S.tex); gl.deleteFramebuffer(S.fb); }
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const f2 = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f2);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    this.dcp = { tex, fb: f2, w, h };
+    if (!ok) { this.softOk = false; gl.bindFramebuffer(gl.FRAMEBUFFER, null); return; }
+    // essai à blanc : si la copie de profondeur n'est pas permise ici, on le sait tout de suite
+    while (gl.getError() !== gl.NO_ERROR);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, f2);
     gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    if (!this.softChecked) { this.softChecked = true; if (gl.getError() !== gl.NO_ERROR) { this.softOk = false; return null; } }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (gl.getError() !== gl.NO_ERROR) this.softOk = false;
+  }
+  depthCopy() {
+    const gl = this.gl, C = this.cible, S = this.dcp;
+    if (!this.softOk || !C || !S || S.w !== C.w || S.h !== C.h) return null;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, C.fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, S.fb);
+    gl.blitFramebuffer(0, 0, C.w, C.h, 0, 0, C.w, C.h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, C.fb);
     return S;
   }
   draw(setCommon) {
@@ -2493,8 +2505,11 @@ export class Crash {
     const ox = this.world.origin.x, oz = this.world.origin.z;
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
     if (this.nSk) {
+      // TRACES : le tampon n'est refait et renvoyé au GPU que si une trace s'est ajoutée ou si l'origine du rendu a bougé. Les traces
+      // ne s'effacent jamais : après le premier dérapage, c'étaient jusqu'à 1 700 segments recalculés et 54 ko renvoyés à chaque image.
       const S = this.sk, B = this.skBuf;
-      for (let i = 0; i < this.nSk; i++) {
+      const frais = this._skT !== this.skHead || this._skN !== this.nSk || this._skX !== ox || this._skZ !== oz;
+      if (frais) for (let i = 0; i < this.nSk; i++) {
         const k = i * 8, o = i * 8;
         B[o] = S[k] - ox; B[o + 1] = S[k + 1] - oz; B[o + 2] = S[k + 2] - ox; B[o + 3] = S[k + 3] - oz; B[o + 4] = S[k + 4]; B[o + 5] = S[k + 5]; B[o + 6] = S[k + 7] + 0.016; B[o + 7] = S[k + 6];
       }
@@ -2502,7 +2517,7 @@ export class Crash {
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -2);
       setCommon(this.pSk);
       gl.bindVertexArray(this.skVao.va);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.skVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, this.nSk * 8), gl.DYNAMIC_DRAW);
+      if (frais) { gl.bindBuffer(gl.ARRAY_BUFFER, this.skVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, this.nSk * 8), gl.DYNAMIC_DRAW); this._skT = this.skHead; this._skN = this.nSk; this._skX = ox; this._skZ = oz; }
       gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, this.nSk);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }

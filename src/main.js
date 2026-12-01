@@ -149,15 +149,23 @@ for (const [name, arr, k] of [['road', world.roadV, 2], ['right', world.rightV, 
 const inst = {};
 {
   const m = boxMesh();
-  let ib;
+  let ib, vb, eb;
   const va = mkVao(() => {
-    staticBuf(gl.ARRAY_BUFFER, m.v);
+    vb = staticBuf(gl.ARRAY_BUFFER, m.v);
     attr(0, 3, 6 * F, 0); attr(1, 3, 6 * F, 3 * F);
     ib = dynBuf(world.boxes.byteLength);
     for (let i = 0; i < 4; i++) attr(2 + i, 4, 16 * F, i * 4 * F, 1);
-    staticBuf(gl.ELEMENT_ARRAY_BUFFER, m.idx);
+    eb = staticBuf(gl.ELEMENT_ARRAY_BUFFER, m.idx);
   });
-  inst.box = { va, ib, n: m.idx.length };
+  // GRAPPES : un second VAO sur les mêmes tampons, dont on déplace le début des instances pour dessiner une grappe à la fois
+  const vaG = mkVao(() => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    attr(0, 3, 6 * F, 0); attr(1, 3, 6 * F, 3 * F);
+    gl.bindBuffer(gl.ARRAY_BUFFER, ib);
+    for (let i = 0; i < 4; i++) attr(2 + i, 4, 16 * F, i * 4 * F, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eb);
+  });
+  inst.box = { va, vaG, ib, n: m.idx.length };
   let ib2;
   const va2 = mkVao(() => {
     staticBuf(gl.ARRAY_BUFFER, m.v);
@@ -178,6 +186,7 @@ const inst = {};
   inst.carboxAll = { va: va3, ib: ib3, n: m.idx.length };
 }
 {
+  // LOD : les indices des trois niveaux de détail à la suite ; le début des instances se déplace pour dessiner une tranche ou une grappe
   const m = palmMesh();
   let ib;
   const va = mkVao(() => {
@@ -185,9 +194,9 @@ const inst = {};
     attr(0, 3, 9 * F, 0); attr(1, 3, 9 * F, 3 * F); attr(2, 2, 9 * F, 6 * F); attr(3, 1, 9 * F, 8 * F);
     ib = dynBuf(world.palms.byteLength);
     attr(4, 4, 8 * F, 0, 1); attr(5, 4, 8 * F, 4 * F, 1);
-    staticBuf(gl.ELEMENT_ARRAY_BUFFER, m.idx);
+    staticBuf(gl.ELEMENT_ARRAY_BUFFER, m.idxLod);
   });
-  inst.palm = { va, ib, n: m.idx.length };
+  inst.palm = { va, ib, lod: m.lod };
 }
 {
   let ib;
@@ -217,6 +226,53 @@ const emptyVao = gl.createVertexArray();
 
 // On redéclare chaque tampon au lieu de l'écraser : le GPU n'a pas à attendre l'image en cours.
 const put = (buf, arr, n) => { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, n === undefined ? arr : arr.subarray(0, Math.max(n, 8)), gl.DYNAMIC_DRAW); };
+// LOD GRAPPES : dessine les instances debut à debut + n d'un tampon d'instances (WebGL2 n'a pas d'instance de départ : on déplace les pointeurs)
+function palmiers(debut, n, niveau) {
+  if (n <= 0) return;
+  const l = inst.palm.lod[niveau];
+  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 8 * F, debut * 8 * F); gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 8 * F, debut * 8 * F + 4 * F);
+  gl.drawElementsInstanced(gl.TRIANGLES, l.n, gl.UNSIGNED_SHORT, l.debut * 2, n);
+}
+// GRAPPES (l'équivalent des « meshlets » pour un décor instancié) : boîtes et palmiers sont rangés en paquets voisins, chacun avec sa
+// sphère englobante (world.grB, world.grP). Une vue ne dessine que les paquets dont la sphère touche sa pyramide : la caméra du jeu
+// (surtout dans les plans de crash, qui regardent de côté ou en arrière, loin des 1,6 km de décor devant), et chaque face du cube
+// d'environnement (une pyramide à 90°). Les paquets voisins partent d'un seul appel. Résultat identique à « tout dessiner ».
+const VUE = { pos: null, f: null, r: null, u: null, tx: 1, ty: 1, kx: 1.4143, ky: 1.4143 };
+function viser(pos, f, r, u, tx, ty) { VUE.pos = pos; VUE.f = f; VUE.r = r; VUE.u = u; VUE.tx = tx; VUE.ty = ty; VUE.kx = Math.hypot(1, tx); VUE.ky = Math.hypot(1, ty); }
+function voit(G, g) {
+  const V = VUE, x = G[g + 2] - V.pos[0], y = G[g + 3] - V.pos[1], z = G[g + 4] - V.pos[2], r = G[g + 5];
+  const zf = x * V.f[0] + y * V.f[1] + z * V.f[2];
+  return zf > -r && Math.abs(x * V.r[0] + y * V.r[1] + z * V.r[2]) < zf * V.tx + r * V.kx && Math.abs(x * V.u[0] + y * V.u[1] + z * V.u[2]) < zf * V.ty + r * V.ky;
+}
+function drawBoxes() {
+  const G = world.grB, n = world.nGrB;
+  gl.bindVertexArray(inst.box.vaG); gl.bindBuffer(gl.ARRAY_BUFFER, inst.box.ib);
+  for (let k = 0; k < n; k++) {
+    if (!voit(G, k * 6)) continue;
+    const debut = G[k * 6];
+    let fin = debut + G[k * 6 + 1];
+    while (k + 1 < n && voit(G, (k + 1) * 6)) { k++; fin = G[k * 6] + G[k * 6 + 1]; }
+    for (let i = 0; i < 4; i++) gl.vertexAttribPointer(2 + i, 4, gl.FLOAT, false, 16 * F, debut * 16 * F + i * 4 * F);
+    gl.drawElementsInstanced(gl.TRIANGLES, inst.box.n, gl.UNSIGNED_SHORT, 0, fin - debut);
+  }
+}
+// Les palmiers. Image du jeu : trois tranches de distance le long de la route (world.palmLod), chacune à son niveau de détail.
+// Cube d'environnement : un niveau de moins (une face fait 256 px, un texel y couvre 6 mrad), choisi par la distance de la grappe.
+function drawPalms(principal) {
+  const G = world.grP, n = world.nGrP, L = world.palmLod, N = world.nPalms;
+  gl.bindVertexArray(inst.palm.va); gl.bindBuffer(gl.ARRAY_BUFFER, inst.palm.ib);
+  const proche = (g) => Math.hypot(G[g + 2] - ENV.pos[0], G[g + 4] - ENV.pos[2]) - G[g + 5] < 150;
+  for (let k = 0; k < n; k++) {
+    if (!voit(G, k * 6)) continue;
+    const debut = G[k * 6], pr = principal || proche(k * 6);
+    let fin = debut + G[k * 6 + 1];
+    while (k + 1 < n && voit(G, (k + 1) * 6) && (principal || proche((k + 1) * 6) === pr)) { k++; fin = G[k * 6] + G[k * 6 + 1]; }
+    if (!principal) { palmiers(debut, fin - debut, pr ? 1 : 2); continue; }
+    // la suite de grappes visibles, découpée aux frontières des tranches de distance
+    const a = Math.min(fin, Math.max(debut, L[0])), b = Math.min(fin, Math.max(debut, L[1]));
+    palmiers(debut, a - debut, 0); palmiers(a, b - a, 1); palmiers(b, fin - b, 2);
+  }
+}
 function uploadWorld(quoi = 'tout') {
   if (quoi === 'tout') {
     for (const k of ['road', 'right', 'left']) put(strips[k].vb, strips[k].arr);
@@ -249,6 +305,7 @@ function allocTargets() {
     T.down.push(makeTarget(gl, bw, bh, hdrFmt()));
     T.up.push(makeTarget(gl, bw, bh, hdrFmt()));
   }
+  crash.preparerProfondeur(T.scene.fb, w, h);       // À-COUP : la copie de profondeur des fumées est prête avant le premier choc
 }
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, num('dpr', 2));
@@ -432,7 +489,7 @@ function drawHeroMesh(c, pass) {
     heroMesh.drawOpaque(c, dm);
     // les pièces arrachées à la voiture du joueur : les vraies pièces du maillage, à la pose donnée par le module de crash
     crash.piecesJoueurAilleurs = true;
-    if (crash.on && crash.pieces) for (const e of crash.pieces(piecesTmp)) if (e.joueur) { pr.set('uCarRoad', e.s, e.d, c.th, 0); heroMesh.drawPiece(e); }
+    if (crash.on && crash.pieces) for (const e of crash.pieces(piecesTmp, true)) if (e.joueur) { pr.set('uCarRoad', e.s, e.d, c.th, 0); heroMesh.drawPiece(e); }
   } else { gl.blendFuncSeparate(gl.ONE, gl.SRC_ALPHA, gl.ZERO, gl.ONE); heroMesh.drawGlass(dm); }
   gl.disable(gl.CULL_FACE);
 }
@@ -450,10 +507,30 @@ function carMatrix(heading, roll, pitch, out) {
 }
 
 // --- rendu ---
+// >>> PROFIL ?prof : temps GPU de chaque passe (requêtes de chronométrage), moyenné, affiché sous la cadence et lisible dans window.__prof.
+// Sans ?prof, passe() ne fait rien. Les requêtes ne s'imbriquent pas : chaque appel ferme la passe en cours et ouvre la suivante.
+const PROF = Q.has('prof') ? { ext: gl.getExtension('EXT_disjoint_timer_query_webgl2'), en: null, file: [], moy: {}, libres: [] } : null;
+function passe(nom) {
+  if (!PROF || !PROF.ext) return;
+  if (PROF.en) { gl.endQuery(PROF.ext.TIME_ELAPSED_EXT); PROF.file.push(PROF.en); PROF.en = null; }
+  // résultats arrivés (quelques images plus tard)
+  while (PROF.file.length && gl.getQueryParameter(PROF.file[0].q, gl.QUERY_RESULT_AVAILABLE)) {
+    const e = PROF.file.shift(), ms = gl.getQueryParameter(e.q, gl.QUERY_RESULT) / 1e6;
+    PROF.moy[e.nom] = PROF.moy[e.nom] === undefined ? ms : PROF.moy[e.nom] * 0.95 + ms * 0.05;
+    PROF.libres.push(e.q);
+  }
+  if (!nom || PROF.file.length > 240) return;
+  const q = PROF.libres.pop() || gl.createQuery();
+  gl.beginQuery(PROF.ext.TIME_ELAPSED_EXT, q);
+  PROF.en = { q, nom };
+}
+if (PROF) window.__prof = PROF.moy;
+// <<< PROFIL
 let time = 0;
 const carsA = new Float32Array(32), carsB = new Float32Array(32);
 const carRot = new Float32Array(9);
 const drawList = [];
+const AUTRES = [];      // voitures à dessiner, liste réutilisée d'une image à l'autre
 const parked = [];
 const NSDF = num('nsdf', 18), MAXCARBOX = 900;
 const carBoxes = new Float32Array(MAXCARBOX * 16), carBoxesAll = new Float32Array(MAXCARBOX * 16);
@@ -482,48 +559,61 @@ function setCommon(pr) {
 }
 
 // Le décor, dessiné pour l'image du jeu (principal) ou pour une face du cube d'environnement.
-function drawWorld(principal) {
-  const p = world.p;
-  for (const [k, pr] of [['road', P.road], ['right', P.right], ['left', P.left]]) {
+// FACES : chaque face du cube ne dessine que ce qu'elle peut voir. Le cube est à 1,05 m du sol : la face du dessus (2) ne regarde qu'à plus
+// de 45° vers le haut, jamais le sol ni la mer ; celle du dessous (3) ne voit que le sol sous la voiture, ni immeubles ni palmiers.
+function drawWorld(principal, face = -1) {
+  const p = world.p, haut = face === 2, bas = face === 3;
+  if (principal) viser(VIEW.pos, VIEW.f, VIEW.r, VIEW.u, VIEW.tanX, VIEW.tanY); else { const B = ENV.faces[face]; viser(ENV.pos, B.f, B.r, B.u, 1, 1); }
+  if (principal) passe('sol');
+  if (!haut) for (const [k, pr] of STRIPS) {
     setCommon(pr);
     gl.bindVertexArray(strips[k].va);
     gl.drawElements(gl.TRIANGLES, strips[k].n, gl.UNSIGNED_SHORT, 0);
   }
-  setCommon(P.box);
-  gl.bindVertexArray(inst.box.va);
-  gl.drawElementsInstanced(gl.TRIANGLES, inst.box.n, gl.UNSIGNED_SHORT, 0, world.nBoxes);
-  const cb = principal ? inst.carbox : inst.carboxAll, ncb = principal ? nCarBox : nCarBoxAll;
-  if (ncb > 0) {
-    gl.bindVertexArray(cb.va);
-    gl.drawElementsInstanced(gl.TRIANGLES, cb.n, gl.UNSIGNED_SHORT, 0, ncb);
-  }
-  if (principal || ENV.palms) {
-    setCommon(P.palm);
-    gl.bindVertexArray(inst.palm.va);
-    gl.drawElementsInstanced(gl.TRIANGLES, inst.palm.n, gl.UNSIGNED_SHORT, 0, world.nPalms);
+  if (!bas) {
+    if (principal) passe('boites');
+    setCommon(P.box);
+    drawBoxes();
+    const cb = principal ? inst.carbox : inst.carboxAll, ncb = principal ? nCarBox : nCarBoxAll;
+    if (ncb > 0) {
+      gl.bindVertexArray(cb.va);
+      gl.drawElementsInstanced(gl.TRIANGLES, cb.n, gl.UNSIGNED_SHORT, 0, ncb);
+    }
+    if (principal || ENV.palms) {
+      if (principal) passe('palmiers');
+      setCommon(P.palm);
+      drawPalms(principal);
+    }
   }
   if (principal) {
+    passe('passants');
     // >>> PIETONS
     pietons.draw(setCommon);
     // <<< PIETONS
+    passe('silhouettes');
     setCommon(P.people);
     P.people.set('uVolume', pietons.pret ? PORTEE : 0);       // PIETONS : les silhouettes proches laissent la place aux personnages en volume
     gl.bindVertexArray(inst.people.va);
     gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, world.nPeople);
+    passe('mouettes');
     setCommon(P.bird);
     P.bird.set('uHeading', world.road.at(p.s, tA).th);
     gl.bindVertexArray(birdVao);
     gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, 12);
   }
-  setCommon(P.ocean);
-  gl.bindVertexArray(oceanVao);
-  gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+  if (principal) passe('mer-ciel');
+  if (!haut) {
+    setCommon(P.ocean);
+    gl.bindVertexArray(oceanVao);
+    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+  }
   gl.depthFunc(gl.LEQUAL);
   setCommon(P.sky);
   gl.bindVertexArray(emptyVao);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.depthFunc(gl.LESS);
 }
+const STRIPS = [['road', P.road], ['right', P.right], ['left', P.left]];
 
 // Cube d'environnement : la scène vue depuis la voiture, pour de vraies réflexions sur la carrosserie.
 const ENV = { on: Q.get('env') !== '0', size: num('envsize', isTouch ? 128 : 256), palms: !isTouch, tex: null, fbs: [], tick: 0, pos: [0, 1, 0],
@@ -532,6 +622,7 @@ const ENV = { on: Q.get('env') !== '0', size: num('envsize', isTouch ? 128 : 256
     { f: [0, 1, 0], r: [1, 0, 0], u: [0, 0, 1] }, { f: [0, -1, 0], r: [1, 0, 0], u: [0, 0, -1] },
     { f: [0, 0, 1], r: [1, 0, 0], u: [0, -1, 0] }, { f: [0, 0, -1], r: [-1, 0, 0], u: [0, -1, 0] }],
   proj: new Float32Array(16), view: new Float32Array(16), vp: new Float32Array(16) };
+const FACES_6 = [0, 1, 2, 3, 4, 5], FACES_5 = [0, 1, 2, 4, 5];
 function initEnv() {
   if (!ENV.on) return;
   const f = hdrFmt(), t = gl.createTexture(), n = ENV.size;
@@ -541,6 +632,8 @@ function initEnv() {
   gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // les carrosseries lisent le cube aux niveaux 0 à 4, jamais plus flou : inutile de recalculer à chaque image les niveaux suivants
+  gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAX_LEVEL, Math.min(4, Math.round(Math.log2(n))));
   const rb = gl.createRenderbuffer();
   gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
   gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, n, n);
@@ -562,11 +655,13 @@ function initEnv() {
 function renderEnv(cx, cz) {
   if (!ENV.on) return;
   ENV.tick++;
-  const faces = isTouch ? (ENV.tick % 2 ? [0, 1, 4] : [5, 2, 3]) : (ENV.tick < 3 ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5]);
+  // sur ordinateur, tout le cube à chaque image, sauf la face du dessous (le bitume qui défile sous la voiture, reflété seulement par
+  // le dessous des pare-chocs) : une image sur deux
+  const faces = isTouch ? (ENV.tick % 2 ? [0, 1, 4] : [5, 2, 3]) : (ENV.tick % 2 ? FACES_5 : FACES_6);
   ENV.pos = [cx, 1.05, cz];
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_CUBE_MAP, null);
   gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
-  for (const i of (ENV.tick < 3 ? [0, 1, 2, 3, 4, 5] : faces)) {
+  for (const i of (ENV.tick < 3 ? FACES_6 : faces)) {
     const B = ENV.faces[i];
     viewFromBasis(ENV.view, B.r, B.u, B.f, ENV.pos);
     mul4(ENV.vp, ENV.proj, ENV.view);
@@ -574,7 +669,7 @@ function renderEnv(cx, cz) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, ENV.fbs[i]);
     gl.viewport(0, 0, ENV.size, ENV.size);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    drawWorld(false);
+    drawWorld(false, i);
   }
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_CUBE_MAP, ENV.tex);
   gl.generateMipmap(gl.TEXTURE_CUBE_MAP);
@@ -592,7 +687,8 @@ function gatherCars() {
   crash.decorateHero(drawList[0], a);
   // <<< CRASH
   /* >>> CASSE hauteur, tangage et roulis sur le terrain */ casse.decorer(drawList[0]); /* <<< CASSE */
-  const autres = [];
+  const autres = AUTRES;
+  autres.length = 0;
   // DÉTAIL : un tirage par voiture (tir), pour que deux berlines de la même couleur n'aient ni la même plaque ni la même sellerie
   for (const c of world.traffic) if (c.s > p.s - 75 && c.s < p.s + 1480) autres.push({ s: c.s, d: c.d, dir: c.dir, wheel: c.wheel, v: c.cur, paint: c.paint, shape: c.shape, tir: c._tir || (c._tir = (++tirSuite * 0.6180339) % 1 + 0.001) });
   for (const c of world.parkedNear(parked)) autres.push({ s: c.s, d: c.d, dir: -1, wheel: 0, v: 0, paint: c.paint, shape: c.shape });      // garées : pas de tirage, pour qu'elles ne changent pas de plaque en devenant des épaves
@@ -657,6 +753,7 @@ function render() {
   tex(0, noiseTex); tex(1, palmTex);
   put(inst.carbox.ib, carBoxes, nCarBox * 16);
   put(inst.carboxAll.ib, carBoxesAll, nCarBoxAll * 16);
+  passe('ombre');
   // >>> MAILLAGE la voiture vue du soleil, pour ses ombres propres
   if (heroMesh.ready && OMBRE_PROPRE) {
     const c = drawList[0];
@@ -667,10 +764,12 @@ function render() {
   gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, heroMesh.shTex);
   // <<< MAILLAGE
   const h0 = world.road.at(p.s, tA);
+  passe('cube');
   renderEnv(h0.x + Math.cos(h0.th) * p.d - ox, h0.z - Math.sin(h0.th) * p.d - oz);
 
+  passe('voitures');
   // >>> PIETONS
-  pietons.update(world, time, cam.pos);
+  pietons.update(world, time, cam);
   // <<< PIETONS
   VIEW.vp = vp; VIEW.pos = cam.pos; VIEW.r = cam.r; VIEW.u = cam.u; VIEW.f = cam.f; VIEW.tanX = cam.tanX; VIEW.tanY = cam.tanY; VIEW.sunDisk = 1;
   gl.bindFramebuffer(gl.FRAMEBUFFER, S.fb);
@@ -703,12 +802,14 @@ function render() {
     gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
   }
   gl.disable(gl.CULL_FACE);
+  passe('joueur');
   // >>> MAILLAGE
   if (heros) drawHeroMesh(heros, 0);
   // <<< MAILLAGE
 
   drawWorld(true);
   /* >>> CASSE morceaux, palmiers couchés, éclats */ casse.dessinerOpaque(setCommon, P.palm); /* <<< CASSE */
+  passe('effets');
   // ombres portées des passants
   gl.depthMask(false);
   gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
@@ -725,6 +826,7 @@ function render() {
   // <<< CRASH
 
   // halo lumineux
+  passe('halo');
   gl.bindVertexArray(emptyVao);
   let src = S;
   for (let i = 0; i < NB; i++) {
@@ -743,6 +845,7 @@ function render() {
     low = u;
   }
   // composition et étalonnage
+  passe('composition');
   const a = world.road.at(p.s + 420, tA);
   const vpt = project(a.x + Math.cos(a.th) * p.d - ox, 1.0, a.z - Math.sin(a.th) * p.d - oz);
   const sun = project(cam.pos[0] + world.sun[0] * 1000, cam.pos[1] + world.sun[1] * 1000, cam.pos[2] + world.sun[2] * 1000);
@@ -763,11 +866,13 @@ function render() {
   // <<< PROFONDEUR
   tex(0, S.tex); tex(1, low.tex);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
+  passe('final');
   const fp = fsPass(P.final, null, canvas.width, canvas.height);
   fp.set('uTex', 0).set('uTexel', 1 / T.ldr.w, 1 / T.ldr.h).set('uTime', time).set('uAspect', aspect);
   tex(0, T.ldr.tex);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.bindVertexArray(null);
+  passe(null);
 }
 
 // --- boucle ---
@@ -792,6 +897,7 @@ function tick(dt) {
   // <<< CASSE
   const quoi = world.needsBuild(time);
   if (quoi === 'tout') { world.build(time); uploadWorld('tout'); } else if (quoi) { world.buildPeople(time); uploadWorld('passants'); }
+  else world.prevoir();       // PRÉVOYANCE : une image sans reconstruction prépare un morceau du décor à venir
   updateCamera(dt);
   sound.update(dt, world.p, input.gas, input.brake);
   // >>> SONS répliques liées aux crashs
@@ -817,7 +923,7 @@ function adapt(ms) {
   else if (avg < target * 1.045 && perf.cool <= 0 && scaleIdx > 0) { scaleIdx--; allocTargets(); perf.cool = 6; }
 }
 
-const fpsBox = Q.has('fps') ? document.getElementById('fps') : null;
+const fpsBox = Q.has('fps') || PROF ? document.getElementById('fps') : null;
 let last = 0, fAcc = 0, fN = 0;
 function loop(now) {
   requestAnimationFrame(loop);
@@ -826,7 +932,7 @@ function loop(now) {
   last = now;
   adapt(ms);
   tick(Math.min(0.05, ms / 1000));
-  if (fpsBox) { fAcc += ms; fN++; if (fAcc > 500) { fpsBox.textContent = `${(1000 * fN / fAcc).toFixed(0)} fps · ${T.scene.w}×${T.scene.h}${LDR ? ' · 8-bit' : ''}`; fAcc = 0; fN = 0; } }
+  if (fpsBox) { fAcc += ms; fN++; if (fAcc > 500) { fpsBox.textContent = `${(1000 * fN / fAcc).toFixed(0)} fps · ${T.scene.w}×${T.scene.h}${LDR ? ' · 8-bit' : ''}` + (PROF ? '\n' + Object.entries(PROF.moy).map(([k, v]) => `${k} ${v.toFixed(2)}`).join('\n') : ''); fAcc = 0; fN = 0; } }
 }
 
 document.addEventListener('visibilitychange', () => { if (document.hidden) sound.suspend(); else { sound.resume(); last = 0; } });

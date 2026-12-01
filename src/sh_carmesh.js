@@ -229,16 +229,18 @@ void main(){
     col += SUN_E * flake * 0.9 * vis * (1.0 - st) * (1.0 - smoothstep(0.0025, 0.0060, fwidth(p.x) + fwidth(p.z)));
     // TÔLE abîmée (les plaques sombres en mosaïque faisaient un camouflage en pixels) : le vernis se ternit par larges plages douces,
     // de fines rayures allongées mettent l'apprêt à nu, quelques éclats de métal au plus fort du choc
-    float dg = smoothstep(0.08, 0.60, vDmg);
-    float plage = vnoise(vec2(p.z * 2.3 + p.y * 1.1, p.x * 2.1 - p.y * 1.7)) * 0.6 + vnoise(vec2(p.z * 5.1 - p.y * 2.0, p.x * 4.7 + p.y * 3.1) + 9.0) * 0.4;
-    float terne = dg * (0.40 + 0.60 * smoothstep(0.30, 0.70, plage));
-    vec3 mat = alb * (sun + amb) * 0.80 + doux(envAt(R, 4.0), 0.5) * 0.05 * aoR;        // peinture sans vernis : plus de reflet net
-    col = mix(col, mat, terne * 0.85);
-    vec3 nu = vec3(0.30, 0.30, 0.31) * (sun + amb) + envAt(R, 3.0) * 0.16 * aoR;
-    float ry = vnoise(vec2(p.z * 3.5 + p.y * 6.0, p.y * 70.0 + p.x * 45.0)) * 0.7 + vnoise(vec2(p.z * 9.0, p.y * 120.0 - p.x * 80.0) + 3.0) * 0.3;
-    col = mix(col, nu, smoothstep(0.71, 0.81, ry) * dg * 0.55);
-    float eclat = smoothstep(0.80, 0.90, vnoise(vec2(p.z * 47.0 + p.y * 21.0, p.x * 43.0 - p.y * 29.0))) * smoothstep(0.45, 0.85, vDmg);
-    col = mix(col, nu * 1.25, eclat * 0.8);
+    if (vDmg > 0.08) {      // tôle intacte : tous les poids ci-dessous sont nuls
+      float dg = smoothstep(0.08, 0.60, vDmg);
+      float plage = vnoise(vec2(p.z * 2.3 + p.y * 1.1, p.x * 2.1 - p.y * 1.7)) * 0.6 + vnoise(vec2(p.z * 5.1 - p.y * 2.0, p.x * 4.7 + p.y * 3.1) + 9.0) * 0.4;
+      float terne = dg * (0.40 + 0.60 * smoothstep(0.30, 0.70, plage));
+      vec3 mat = alb * (sun + amb) * 0.80 + doux(envAt(R, 4.0), 0.5) * 0.05 * aoR;        // peinture sans vernis : plus de reflet net
+      col = mix(col, mat, terne * 0.85);
+      vec3 nu = vec3(0.30, 0.30, 0.31) * (sun + amb) + envAt(R, 3.0) * 0.16 * aoR;
+      float ry = vnoise(vec2(p.z * 3.5 + p.y * 6.0, p.y * 70.0 + p.x * 45.0)) * 0.7 + vnoise(vec2(p.z * 9.0, p.y * 120.0 - p.x * 80.0) + 3.0) * 0.3;
+      col = mix(col, nu, smoothstep(0.71, 0.81, ry) * dg * 0.55);
+      float eclat = smoothstep(0.80, 0.90, vnoise(vec2(p.z * 47.0 + p.y * 21.0, p.x * 43.0 - p.y * 29.0))) * smoothstep(0.45, 0.85, vDmg);
+      col = mix(col, nu * 1.25, eclat * 0.8);
+    }
   } else if (m < 1.5) {
     // chrome
     col = envAt(R, 0.0) * 0.86 * aoR + SUN_E * sunSpec * vis;
