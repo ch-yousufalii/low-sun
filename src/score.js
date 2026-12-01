@@ -2,7 +2,11 @@
 // monte le multiplicateur ; les tonneaux donnent un bonus. La série est encaissée quand tout se calme, puis on repart.
 // Le module de crash prévient par crash.onImpact(A, B, violence, proche) ; tout le reste se lit ici.
 
-const fmt = (n) => Math.round(n).toLocaleString('en-US');
+// À-COUP : un seul formateur, créé au chargement. toLocaleString en construisait un à chaque appel, et le tout premier (au premier
+// objet cassé, en plein choc) payait l'initialisation des données de langue du navigateur : une dizaine de millisecondes.
+const NF = new Intl.NumberFormat('en-US');
+NF.format(0);
+const fmt = (n) => NF.format(Math.round(n));
 
 export class Score {
   constructor({ crash, hud = true }) {
@@ -211,16 +215,22 @@ export class Score {
     if (e.total.textContent !== t) e.total.textContent = t;
     const actif = S || D;
     if (e.serie.classList.contains('on') !== !!actif) e.serie.classList.toggle('on', !!actif);
-    e.serie.classList.toggle('fin', !S && !!D);
+    const fin = !S && !!D;
+    if (e.serie.classList.contains('fin') !== fin) e.serie.classList.toggle('fin', fin);
     if (actif) {
+      // (le texte n'est réécrit que s'il a changé : chaque écriture invalide la mise en page, vingt fois par seconde)
       const X = S || D, m = Math.min(10, Math.max(1, X.autos.size));
-      e.pts.textContent = '+' + fmt(X.pts);
-      e.mult.textContent = m > 1 ? '×' + m : '';
-      const bouts = [];
-      if (X.autos.size) bouts.push(X.autos.size > 1 ? `${X.autos.size} cars` : '1 car');
-      if (X.tours) bouts.push(X.tours > 1 ? `${X.tours} barrel rolls` : '1 barrel roll');
-      if (X.objets) bouts.push(X.objets > 1 ? `${X.objets} things smashed` : '1 thing smashed');
-      e.info.textContent = bouts.join(' · ');
+      const cle = X.pts + '|' + X.autos.size + '|' + (X.tours || 0) + '|' + (X.objets || 0);
+      if (cle !== this._cleSerie) {
+        this._cleSerie = cle;
+        e.pts.textContent = '+' + fmt(X.pts);
+        e.mult.textContent = m > 1 ? '×' + m : '';
+        const bouts = [];
+        if (X.autos.size) bouts.push(X.autos.size > 1 ? `${X.autos.size} cars` : '1 car');
+        if (X.tours) bouts.push(X.tours > 1 ? `${X.tours} barrel rolls` : '1 barrel roll');
+        if (X.objets) bouts.push(X.objets > 1 ? `${X.objets} things smashed` : '1 thing smashed');
+        e.info.textContent = bouts.join(' · ');
+      }
     }
     const p = this.pop[this.pop.length - 1];
     const txt = p ? `${p.titre} ${p.detail}` : '';

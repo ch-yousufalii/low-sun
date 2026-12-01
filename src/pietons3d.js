@@ -413,17 +413,27 @@ export class Pietons3d {
     /* >>> MANNEQUIN */ this.types[i].sq = sq; /* <<< MANNEQUIN */
   }
 
-  // Range les passants proches (et ceux qui volent) par personnage. cam : position de la caméra dans l'espace du rendu.
-  update(world, time, cam) {
+  // Range les passants proches (et ceux qui volent) par personnage. vue : la caméra dans l'espace du rendu (pos, f, r, u, tanX, tanY).
+  // CHAMP : un passant debout hors du champ de la caméra n'est pas dessiné du tout. Chacun fait 3 200 triangles, et la caméra ne voit
+  // qu'un cinquième du cercle de 78 m autour d'elle : c'était la passe la plus chère de l'image, pour des personnages dans son dos.
+  // (les pantins, eux, restent : leur ombre peut être à l'image quand ils n'y sont pas)
+  update(world, time, vue) {
     if (!this.pret) return;
     for (const t of this.types) t.n = 0;
-    const a = this._a || (this._a = {}), ox = world.origin.x, oz = world.origin.z;
+    const a = this._a || (this._a = {}), ox = world.origin.x, oz = world.origin.z, cam = vue.pos;
+    const F = vue.f, R = vue.r, U = vue.u, kx = Math.hypot(1, vue.tanX), ky = Math.hypot(1, vue.tanY);
     const pose = (perso, s, d, y, th, h, phase, rot, axe) => {
       const t = this.types[((perso % NOMS.length) + NOMS.length) % NOMS.length];
       if (t.n >= MAXI) return;
       world.road.at(s, a);
       const x = a.x + Math.cos(a.th) * d - ox, z = a.z - Math.sin(a.th) * d - oz;
       if (Math.hypot(x - cam[0], z - cam[2]) > PORTEE) return;
+      if (phase > -1.5) {
+        // sphère autour du passant (centre à mi-hauteur, rayon : sa demi-taille et la foulée) contre les quatre plans du champ
+        const vx = x - cam[0], vy = y + h * 0.5 - cam[1], vz = z - cam[2], r = h * 0.75;
+        const zf = vx * F[0] + vy * F[1] + vz * F[2];
+        if (zf < -r || Math.abs(vx * R[0] + vy * R[1] + vz * R[2]) > zf * vue.tanX + r * kx || Math.abs(vx * U[0] + vy * U[1] + vz * U[2]) > zf * vue.tanY + r * ky) return;
+      }
       const i = t.n++ * 8, I = t.inst;
       I[i] = x; I[i + 1] = y; I[i + 2] = z; I[i + 3] = a.th + th; I[i + 4] = h; I[i + 5] = phase; I[i + 6] = rot; I[i + 7] = axe;
       /* >>> MANNEQUIN */ return true; /* <<< MANNEQUIN */

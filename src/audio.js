@@ -13,6 +13,14 @@ const RADIO = [['radio_14', 'Twelve Inch Sunrise'], ['radio_13', 'Tailpipe Funk'
   ['radio_19', 'After Hours'], ['radio_6', 'Velvet Strings']];
 const STATION = 'Low Sun FM';
 
+// AUTOMATION : une cible déjà demandée n'est pas redemandée. Viser deux fois la même valeur ne change pas la courbe (même cible, même
+// constante de temps), mais chaque appel ajoute un événement à la file du paramètre : vingt-cinq par image, plus un par son en cours.
+function vise(param, valeur, t, tau) {
+  if (Math.abs(valeur - param._vise) <= 1e-4 * Math.max(1, Math.abs(valeur))) return;
+  param._vise = valeur;
+  param.setTargetAtTime(valeur, t, tau);
+}
+
 export class Sound {
   constructor() {
     this.ctx = null; this.muted = false; this.pret = false;
@@ -202,12 +210,12 @@ export class Sound {
     if (sl > 0.8 && this.slowVu <= 0.8) this.play('ralenti_sortie', { gain: 0.45, sortie: 'film' });
     this.slowVu = sl;
     const q = this.q();
-    this.mondeLP.frequency.setTargetAtTime(sl < 0.98 ? 500 + 9000 * sl * sl : 20000, t, 0.08);
-    for (const a of this.actifs) a.s.playbackRate.setTargetAtTime(a.rate * q, t, 0.05);
+    vise(this.mondeLP.frequency, sl < 0.98 ? 500 + 9000 * sl * sl : 20000, t, 0.08);
+    for (const a of this.actifs) vise(a.s.playbackRate, a.rate * q, t, 0.05);
     // --- radio : discrète sous la voix, étouffée et ralentie pendant le ralenti
     if (this.radioEl) {
-      this.radioG.gain.setTargetAtTime(this.radioOn ? 0.86 * (t < this.voixFin ? 0.30 : 1) * (0.7 + 0.3 * sl) : 0, t, 0.18);
-      this.radioLP.frequency.setTargetAtTime(sl < 0.98 ? 700 + 9000 * sl * sl : 14000, t, 0.1);
+      vise(this.radioG.gain, this.radioOn ? 0.86 * (t < this.voixFin ? 0.30 : 1) * (0.7 + 0.3 * sl) : 0, t, 0.18);
+      vise(this.radioLP.frequency, sl < 0.98 ? 700 + 9000 * sl * sl : 14000, t, 0.1);
       const rr = Math.round((0.55 + 0.45 * sl) * 50) / 50;
       if (rr !== this.radioRate) { this.radioRate = rr; try { this.radioEl.playbackRate = rr; } catch (e) { /* rien */ } }
     }
@@ -228,24 +236,24 @@ export class Sound {
     const cible2 = 95 * Math.pow(clamp(this.rpm, 600, 7000) / 900, 0.765);
     const E = this.moteurs, lr = Math.log(cible2);
     const wR = this.ralenti ? clamp(1 - v / 5, 0, 1) * (1 - 0.75 * this.charge) : 0;
-    if (this.ralenti) { this.ralenti.g.gain.setTargetAtTime(wR * 0.9, t, 0.08); this.ralenti.s.playbackRate.setTargetAtTime(clamp(0.94 + (this.rpm - 880) / 2600, 0.9, 1.45) * q, t, 0.05); }
+    if (this.ralenti) { vise(this.ralenti.g.gain, wR * 0.9, t, 0.08); vise(this.ralenti.s.playbackRate, clamp(0.94 + (this.rpm - 880) / 2600, 0.9, 1.45) * q, t, 0.05); }
     for (let i = 0; i < E.length; i++) {
       const l0 = Math.log(E[i].f), bas = i > 0 ? Math.log(E[i - 1].f) : -1e9, haut = i < E.length - 1 ? Math.log(E[i + 1].f) : 1e9;
       let w = lr <= l0 ? (i === 0 ? 1 : clamp((lr - bas) / (l0 - bas), 0, 1)) : (i === E.length - 1 ? 1 : clamp((haut - lr) / (haut - l0), 0, 1));
       w = Math.sqrt(w) * (1 - 0.85 * wR);
-      E[i].p.g.gain.setTargetAtTime(w * (0.42 + 0.58 * this.charge), t, 0.05);
-      E[i].p.s.playbackRate.setTargetAtTime(clamp(cible2 / E[i].f, 0.55, 1.95) * q, t, 0.045);
+      vise(E[i].p.g.gain, w * (0.42 + 0.58 * this.charge), t, 0.05);
+      vise(E[i].p.s.playbackRate, clamp(cible2 / E[i].f, 0.55, 1.95) * q, t, 0.045);
     }
-    this.motLP.frequency.setTargetAtTime(1100 + this.charge * 9500 + frac * 2500, t, 0.07);
+    vise(this.motLP.frequency, 1100 + this.charge * 9500 + frac * 2500, t, 0.07);
     // --- route, vent, bord de mer
     const k = Math.min(1, v / 72);
-    if (this.vent) { this.vent.g.gain.setTargetAtTime(Math.pow(k, 1.5) * 0.46, t, 0.2); this.vent.s.playbackRate.setTargetAtTime((0.75 + 0.5 * k) * q, t, 0.2); }
-    if (this.amb) this.amb.g.gain.setTargetAtTime(0.40 * (1 - 0.62 * k), t, 0.5);
+    if (this.vent) { vise(this.vent.g.gain, Math.pow(k, 1.5) * 0.46, t, 0.2); vise(this.vent.s.playbackRate, (0.75 + 0.5 * k) * q, t, 0.2); }
+    if (this.amb) vise(this.amb.g.gain, 0.40 * (1 - 0.62 * k), t, 0.5);
     const glisse = Math.max(clamp((p.scrape || 0) * 0.07, 0, 0.3), brake > 0.5 && v > 12 ? 0.32 * Math.min(1, v / 30) : 0, this.skid || 0);
-    if (this.criss) { this.criss.g.gain.setTargetAtTime(glisse, t, 0.06); this.criss.s.playbackRate.setTargetAtTime((0.9 + 0.25 * k) * q, t, 0.1); }
-    if (this.racle) { this.racle.g.gain.setTargetAtTime(clamp(this.grind || 0, 0, 1) * 0.8, t, 0.06); this.racle.s.playbackRate.setTargetAtTime(q, t, 0.1); }
-    if (this.vap) this.vap.g.gain.setTargetAtTime(clamp(this.steam || 0, 0, 1) * 0.5, t, 0.3);
-    if (this.feu) { this.feu.g.gain.setTargetAtTime(clamp(this.fire || 0, 0, 1) * 0.7, t, 0.25); this.feu.s.playbackRate.setTargetAtTime(q, t, 0.1); }      // FEU : une épave qui brûle (niveau posé par le module de crash)
+    if (this.criss) { vise(this.criss.g.gain, glisse, t, 0.06); vise(this.criss.s.playbackRate, (0.9 + 0.25 * k) * q, t, 0.1); }
+    if (this.racle) { vise(this.racle.g.gain, clamp(this.grind || 0, 0, 1) * 0.8, t, 0.06); vise(this.racle.s.playbackRate, q, t, 0.1); }
+    if (this.vap) vise(this.vap.g.gain, clamp(this.steam || 0, 0, 1) * 0.5, t, 0.3);
+    if (this.feu) { vise(this.feu.g.gain, clamp(this.fire || 0, 0, 1) * 0.7, t, 0.25); vise(this.feu.s.playbackRate, q, t, 0.1); }      // FEU : une épave qui brûle (niveau posé par le module de crash)
     // --- les autres voitures qu'on croise ou qu'on double : un souffle qui passe du bon côté
     const W = this.world;
     let frole = false;

@@ -82,7 +82,7 @@ export class Casse {
     this.objs = new Map(); this.liste = []; this.palms = []; this.poses = []; this.immeubles = []; this.aFinir = false;
     this.partis = new Map();              // clé d'un objet cassé → son abscisse (pour l'oublier loin derrière)
     this.marques = new Map();             // palmiers marqués « abattus » dans la table : clé → { i, v, s }
-    this.trousL = []; this.trous = new Float32Array(32);      // rez-de-chaussée cassés : abscisse, demi-largeur, haut, bas
+    this.trousL = []; this.trous = new Float32Array(32); this.trousV = 1;      // rez-de-chaussée cassés : abscisse, demi-largeur, haut, bas
     this.sale = 0;                        // tampons du décor à renvoyer au GPU : 1 boîtes, 2 palmiers, 4 ombres
     // voiture
     this.y = 0; this.vy = 0; this.air = false; this.tAir = 0; this.gPrev = 0; this.sol0 = 0;
@@ -244,6 +244,7 @@ export class Casse {
     const p = this.world.p, T = this.trous, L = this.trousL;
     L.sort((a, b) => Math.abs(a.s - p.s - 25) - Math.abs(b.s - p.s - 25));
     for (let i = 0; i < 8; i++) { const t = L[i]; T[i * 4] = t ? t.s : 0; T[i * 4 + 1] = t ? t.hw : 0; T[i * 4 + 2] = t ? t.y1 : 0; T[i * 4 + 3] = t ? t.y0 : 0; }
+    this.trousV++;
   }
   // Ce que main.js doit renvoyer au GPU après une casse (et remise à zéro).
   aEnvoyer() { const s = this.sale; this.sale = 0; return s; }
@@ -585,6 +586,7 @@ export class Casse {
   epaves() {
     const w = this.world, c = this.crash, p = w.p;
     if (!c.on || c.fadePhase) return;
+    if (!c.bodies.length && !c.playerDyn) return;      // (aucune épave : rien à faire, et pas de fermeture créée pour rien à chaque pas)
     let L = null;
     const une = (b) => {
       if (b.sleep || Math.abs(b.s - p.s) > 90) return;
@@ -1266,7 +1268,13 @@ export class Casse {
   }
   // Supplément de cap pour la caméra : au-delà du braquage habituel, elle tourne avec la voiture.
   capCamera() { const y = this.world.p.yaw, e = Math.abs(y) - 0.30; return this.crash.playerDyn || e <= 0 ? 0 : Math.sign(y) * e * 0.62; }
-  communs(pr) { pr.set('uCasse', this.crash.playerDyn ? 0 : this.y, this.crash.playerDyn ? 0 : this.ombre, 0, 0); pr.set('uTrous', this.trous); }
+  // (appelé à chaque changement de programme, une soixantaine de fois par image : les trous des façades ne sont renvoyés à un programme
+  // que s'ils ont changé depuis son dernier passage)
+  communs(pr) {
+    const dyn = this.crash.playerDyn;
+    pr.set('uCasse', dyn ? 0 : this.y, dyn ? 0 : this.ombre, 0, 0);
+    if (pr._trous !== this.trousV) { pr._trous = this.trousV; pr.set('uTrous', this.trous); }
+  }
 
   // ---------- rendu : morceaux, palmiers couchés, particules ----------
   initGL() {
@@ -1509,11 +1517,13 @@ export class Casse {
     // <<< ARBRES
     if (this.nOr) {
       const R = this.Or, B = this.oBuf;
-      for (let i = 0; i < this.nOr; i++) { const k = i * 8; B[k] = R[k] - ox; B[k + 1] = R[k + 1]; B[k + 2] = R[k + 2] - oz; B[k + 3] = R[k + 3]; B[k + 4] = R[k + 4] - ox; B[k + 5] = R[k + 5]; B[k + 6] = R[k + 6] - oz; B[k + 7] = R[k + 7]; }
+      // TRACES : comme les traces de pneus de crash.js, les ornières ne sont renvoyées au GPU que si elles ont changé
+      const frais = this._orT !== this.orTete || this._orN !== this.nOr || this._orX !== ox || this._orZ !== oz;
+      if (frais) for (let i = 0; i < this.nOr; i++) { const k = i * 8; B[k] = R[k] - ox; B[k + 1] = R[k + 1]; B[k + 2] = R[k + 2] - oz; B[k + 3] = R[k + 3]; B[k + 4] = R[k + 4] - ox; B[k + 5] = R[k + 5]; B[k + 6] = R[k + 6] - oz; B[k + 7] = R[k + 7]; }
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -2);
       setCommon(this.pO);
       gl.bindVertexArray(this.oVao.va);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.oVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, this.nOr * 8), gl.DYNAMIC_DRAW);
+      if (frais) { gl.bindBuffer(gl.ARRAY_BUFFER, this.oVao.ib); gl.bufferData(gl.ARRAY_BUFFER, B.subarray(0, this.nOr * 8), gl.DYNAMIC_DRAW); this._orT = this.orTete; this._orN = this.nOr; this._orX = ox; this._orZ = oz; }
       gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, this.nOr);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
