@@ -570,20 +570,18 @@ function drawWorld(principal, face = -1) {
     gl.bindVertexArray(strips[k].va);
     gl.drawElements(gl.TRIANGLES, strips[k].n, gl.UNSIGNED_SHORT, 0);
   }
-  if (!bas) {
-    if (principal) passe('boites');
-    setCommon(P.box);
-    drawBoxes();
-    const cb = principal ? inst.carbox : inst.carboxAll, ncb = principal ? nCarBox : nCarBoxAll;
-    if (ncb > 0) {
-      gl.bindVertexArray(cb.va);
-      gl.drawElementsInstanced(gl.TRIANGLES, cb.n, gl.UNSIGNED_SHORT, 0, ncb);
-    }
-    if (principal || ENV.palms) {
-      if (principal) passe('palmiers');
-      setCommon(P.palm);
-      drawPalms(principal);
-    }
+  if (principal) passe('boites');
+  setCommon(P.box);
+  drawBoxes();
+  const cb = principal ? inst.carbox : inst.carboxAll, ncb = principal ? nCarBox : nCarBoxAll;
+  if (ncb > 0) {
+    gl.bindVertexArray(cb.va);
+    gl.drawElementsInstanced(gl.TRIANGLES, cb.n, gl.UNSIGNED_SHORT, 0, ncb);
+  }
+  if (!bas && (principal || ENV.palms)) {
+    if (principal) passe('palmiers');
+    setCommon(P.palm);
+    drawPalms(principal);
   }
   if (principal) {
     passe('passants');
